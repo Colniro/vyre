@@ -8,7 +8,7 @@
 //! (`updates = <adresse oder ordner>`, `updates = aus` schaltet die Prüfung ab).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -53,13 +53,7 @@ fn is_web(source: &str) -> bool {
 
 fn read(source: &str) -> Result<Vec<u8>, String> {
     if is_web(source) {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent(format!("Vyre/{CURRENT}"))
-            .build()
-            .into();
-        let resp = agent.get(source).call().map_err(|e| format!("{source}: {e}"))?;
-        resp.into_body().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("{source}: {e}"))
+        crate::fetch::via_child(source)
     } else {
         std::fs::read(source).map_err(|e| format!("{source}: {e}"))
     }
@@ -79,7 +73,7 @@ pub fn resolve(manifest_source: &str, url: &str) -> String {
 }
 
 fn stamp_file() -> Option<PathBuf> {
-    crate::engine::profile_dir().parent().map(|p| p.join("letzte-update-pruefung"))
+    Some(crate::engine::data_dir().join("letzte-update-pruefung"))
 }
 
 fn now() -> u64 {
@@ -191,7 +185,7 @@ mod tests {
         let source = dir.join("update.json").display().to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         download(source, manifest, move |e| tx.send(e).unwrap());
-        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+        match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
             Event::Failed(e) => assert!(e.contains("Prüfsumme")),
             other => panic!("{other:?}"),
         }

@@ -12,10 +12,7 @@ pub struct Session {
 }
 
 pub fn path() -> PathBuf {
-    crate::engine::profile_dir()
-        .parent()
-        .map(|p| p.join("sitzung.txt"))
-        .unwrap_or_else(|| PathBuf::from("sitzung.txt"))
+    crate::engine::data_dir().join("sitzung.txt")
 }
 
 impl Session {

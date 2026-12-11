@@ -53,7 +53,7 @@ Name: "{autoprograms}\Vyre (privates Fenster)"; Filename: "{app}\vyre.exe"; Para
 Name: "{autodesktop}\Vyre"; Filename: "{app}\vyre.exe"; Tasks: desktopicon
 
 [Registry]
-; "vyre" im Terminal (vyre open, tabs, reload, konsole, update).
+; "vyre <adresse>" im Terminal.
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]

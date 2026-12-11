@@ -1,8 +1,8 @@
-//! WebView2 (Chromium von Microsoft Edge) als Ersatz-Engine für Seiten, die Servo nicht schafft.
+//! Webseiten mit WebView2 (Chromium, in Windows schon enthalten).
 //!
-//! Jeder Edge-Tab ist ein eigenes Kind-Fenster von WebView2 im Hauptfenster, genau wie Servos
-//! Seitenfenster. Die Laufzeit (`msedgewebview2.exe`) startet erst, wenn der erste Tab sie
-//! braucht, und benutzt ein eigenes Profil unter `%LOCALAPPDATA%\Vyre\WebView2`.
+//! Jeder wache Tab ist ein eigenes Kind-Fenster im Hauptfenster. Die Laufzeit
+//! (`msedgewebview2.exe`) startet erst mit der ersten Webseite und endet, sobald alle Tabs
+//! schlafen. Das Profil liegt unter `%LOCALAPPDATA%\Vyre\WebView2`.
 //!
 //! Abschottung: Diagnose, Crash-Berichte, SmartScreen, Hintergrund-Verbindungen, Autofill und
 //! Passwort-Speicher sind abgeschaltet. Was WebView2 darüber hinaus selbst sendet, lässt sich
@@ -19,28 +19,29 @@ use webview2_com::*;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_DELETE, VK_F2, VK_F3, VK_F5, VK_F6, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
+    GetKeyState, VK_CONTROL, VK_DELETE, VK_F5, VK_F6, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
-use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::Window;
 
 use crate::blocker::Blocker;
 use crate::engine::PageState;
 use crate::history::Store;
 
-/// Startoptionen, die WebView2 so weit wie möglich vom Nach-Hause-Telefonieren abhalten.
+/// Startoptionen: so wenig wie möglich nach Hause telefonieren und Speicher sparen (die letzte
+/// Zeile: kleinere Zwischenspeicher wie auf schwachen Geräten, JavaScript auf Größe statt Tempo).
+/// Bewusst nicht dabei: `--in-process-gpu`. Das spart noch mehr, nimmt der Grafik aber ihre Sandbox.
 const BROWSER_ARGS: &str = "--disable-features=msSmartScreenProtection,msEdgeShoppingAssistant,\
 msEdgeCollections,msWebOOUI,msPdfOOUI,msEdgeFeedback,msEdgeTranslate,AutofillServerCommunication \
 --disable-background-networking --disable-component-update --disable-domain-reliability \
 --disable-client-side-phishing-detection --disable-sync --disable-breakpad --no-pings \
---metrics-recording-only --no-first-run --no-default-browser-check";
+--metrics-recording-only --no-first-run --no-default-browser-check \
+--enable-low-end-device-mode --js-flags=--optimize-for-size";
 
 /// Was ein Edge-Tab der Oberfläche melden will.
 pub enum EdgeEvent {
     /// Ein Tastenkürzel des Browsers wurde in der Seite gedrückt.
-    Shortcut(Key, ModifiersState),
+    Shortcut(Shortcut),
     /// Die Seite hat den Tastaturfokus bekommen (Klick hinein).
     Focused,
     /// Die Seite will einen neuen Tab öffnen.
@@ -49,23 +50,47 @@ pub enum EdgeEvent {
     NoHttps(String),
     /// Nachricht des Passwort-Skripts: Adresse der Seite, Nachricht.
     Message(String, String),
-    /// Meldung der Seitenkonsole: Stufe, Text.
-    Console(String, String),
+    /// Die Navigation ist fertig.
+    Loaded,
+    /// WebView2 konnte den Tab nicht anlegen oder der Prozess der Seite ist abgestürzt.
+    Broken,
 }
 
-/// Gemeinsamer Zustand aller Edge-Tabs.
+/// Gemeinsamer Zustand aller Tabs.
 pub struct EdgeShared {
-    pub main: Arc<Window>,
+    /// Hauptfenster: Elternfenster der Seiten und Empfänger von [`crate::app::WM_EVENTS`].
+    pub main: HWND,
     pub history: Arc<Store>,
     pub blocker: Arc<Blocker>,
     pub settings: crate::settings::Shared,
-    /// Hosts, die Vyre auf HTTPS umgeleitet hat (gemeinsam mit den Servo-Tabs).
+    /// Hosts, die Vyre auf HTTPS umgeleitet hat.
     pub upgraded: Rc<RefCell<std::collections::HashSet<String>>>,
     pub downloads: crate::downloads::Downloads,
-    /// Laufende WebView2-Downloads (zum Pausieren, Fortsetzen, Abbrechen).
-    pub download_ops: RefCell<std::collections::HashMap<u64, ICoreWebView2DownloadOperation>>,
+    /// WebView2-Downloads mit ihrem Tab (zum Pausieren, Fortsetzen, Abbrechen).
+    pub download_ops: RefCell<std::collections::HashMap<u64, (u64, ICoreWebView2DownloadOperation)>>,
     /// Meldungen pro Tab-Nummer, abgeholt vom Hauptprogramm.
     pub events: RefCell<Vec<(u64, EdgeEvent)>>,
+}
+
+impl EdgeShared {
+    fn push(&self, tab: u64, event: EdgeEvent) {
+        self.events.borrow_mut().push((tab, event));
+        self.wake();
+    }
+
+    /// Weckt das Hauptfenster: Ereignisse abholen und neu zeichnen.
+    fn wake(&self) {
+        // SAFETY: Das Hauptfenster lebt länger als alle Tabs.
+        let _ = unsafe { PostMessageW(Some(self.main), crate::app::WM_EVENTS, Default::default(), Default::default()) };
+    }
+
+    /// Lädt dieser Tab gerade etwas herunter? Dann darf er nicht schlafen.
+    pub fn has_download(&self, tab: u64) -> bool {
+        self.download_ops
+            .borrow()
+            .iter()
+            .any(|(id, (t, _))| *t == tab && self.downloads.get(*id).is_some_and(|e| e.is_active()))
+    }
 }
 
 enum EnvState {
@@ -75,21 +100,13 @@ enum EnvState {
     Failed,
 }
 
-/// Die WebView2-Laufzeit; wird beim ersten Edge-Tab gestartet.
+/// Die WebView2-Laufzeit; wird mit der ersten Webseite gestartet.
 pub struct EdgeRuntime {
     pub shared: Rc<EdgeShared>,
     env: Rc<RefCell<EnvState>>,
-    parent: HWND,
     dir: PathBuf,
     /// Privates Fenster: Tabs im InPrivate-Modus (nichts wird gespeichert).
     private: bool,
-}
-
-pub(crate) fn hwnd(window: &Window) -> HWND {
-    match window.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => HWND(h.hwnd.get() as *mut _),
-        _ => HWND::default(),
-    }
 }
 
 fn read(f: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
@@ -99,17 +116,35 @@ fn read(f: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
 
 impl EdgeRuntime {
     pub fn new(shared: Rc<EdgeShared>, dir: PathBuf, private: bool) -> Self {
-        let parent = hwnd(&shared.main);
-        Self { shared, env: Rc::new(RefCell::new(EnvState::None)), parent, dir, private }
+        Self { shared, env: Rc::new(RefCell::new(EnvState::None)), dir, private }
     }
 
-    /// Das Hauptfenster, in dem die WebView2-Tabs liegen.
-    pub fn parent(&self) -> HWND {
-        self.parent
+    /// Alle Tabs schlafen: Laufzeit loslassen, damit sich ihre Prozesse beenden.
+    pub fn release(&self) {
+        let mut state = self.env.borrow_mut();
+        if matches!(*state, EnvState::Ready(_) | EnvState::Failed) {
+            *state = EnvState::None;
+            log::info!("WebView2 losgelassen");
+        }
     }
 
-    pub fn failed(&self) -> bool {
-        matches!(*self.env.borrow(), EnvState::Failed)
+    /// Alle Prozesse der laufenden WebView2-Laufzeit.
+    pub fn process_ids(&self) -> Vec<u32> {
+        let EnvState::Ready(env) = &*self.env.borrow() else { return Vec::new() };
+        // SAFETY: gültige COM-Objekte auf dem UI-Thread.
+        unsafe {
+            let list = env.cast::<ICoreWebView2Environment8>().and_then(|e| e.GetProcessInfos());
+            let Ok(list) = list else { return Vec::new() };
+            let mut n = 0u32;
+            let _ = list.Count(&mut n);
+            (0..n)
+                .filter_map(|i| {
+                    let mut pid = 0i32;
+                    list.GetValueAtIndex(i).ok()?.ProcessId(&mut pid).ok()?;
+                    Some(pid as u32)
+                })
+                .collect()
+        }
     }
 
     /// Führt `f` aus, sobald die Laufzeit bereit ist (startet sie beim ersten Mal).
@@ -136,7 +171,7 @@ impl EdgeRuntime {
         let options = CoreWebView2EnvironmentOptions::default();
         // SAFETY: Die Optionen werden nur hier und nur auf diesem Thread gesetzt.
         unsafe {
-            options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
+            options.set_additional_browser_arguments(if self.shared.settings.get().gpu { BROWSER_ARGS.to_string() } else { format!("{BROWSER_ARGS} --disable-gpu") });
             // Abstürze nicht an Microsoft melden.
             options.set_is_custom_crash_reporting_enabled(true);
             options.set_enable_tracking_prevention(true);
@@ -173,7 +208,7 @@ impl EdgeRuntime {
     /// Pausiert, setzt fort oder bricht einen WebView2-Download ab.
     pub fn download_control(&self, id: u64, op: &str) {
         let ops = self.shared.download_ops.borrow();
-        let Some(d) = ops.get(&id) else { return };
+        let Some((_, d)) = ops.get(&id) else { return };
         // SAFETY: gültiges COM-Objekt auf dem UI-Thread.
         let _ = unsafe {
             match op {
@@ -185,16 +220,16 @@ impl EdgeRuntime {
         };
     }
 
-    /// Legt einen Edge-Tab an. Er lädt `url`, sobald WebView2 bereit ist.
+    /// Legt einen wachen Tab an. Er lädt `url`, sobald WebView2 bereit ist.
     pub fn create_view(
         &self,
         id: u64,
         url: Url,
         bounds: (i32, i32, u32, u32),
         visible: bool,
-        cookies: Vec<EdgeCookie>,
+        state: Rc<RefCell<PageState>>,
     ) -> EdgeView {
-        let state = Rc::new(RefCell::new(PageState { url: Some(url.clone()), loading: true, ..Default::default() }));
+        state.borrow_mut().loading = true;
         let inner = Rc::new(Inner {
             controller: RefCell::new(None),
             webview: RefCell::new(None),
@@ -204,22 +239,25 @@ impl EdgeRuntime {
             visible: Cell::new(visible),
             closed: Cell::new(false),
         });
-        let view = EdgeView { state: state.clone(), inner: inner.clone() };
+        let view = EdgeView { inner: inner.clone() };
         let shared = self.shared.clone();
-        let parent = self.parent;
+        let parent = self.shared.main;
         let private = self.private;
         self.with_env(move |env| {
             let env2 = env.clone();
             let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
                 let Some(controller) = controller.filter(|_| result.is_ok()) else {
-                    log::error!("WebView2-Tab nicht erstellt: {result:?}");
+                    if !inner.closed.get() {
+                        log::error!("WebView2-Tab nicht erstellt: {result:?}");
+                        shared.push(id, EdgeEvent::Broken);
+                    }
                     return Ok(());
                 };
                 if inner.closed.get() {
                     let _ = unsafe { controller.Close() };
                     return Ok(());
                 }
-                if let Err(e) = setup(&env2, &controller, &inner, &state, &shared, id, &cookies) {
+                if let Err(e) = setup(&env2, &controller, &inner, &state, &shared, id) {
                     log::error!("WebView2-Tab einrichten: {e}");
                 }
                 Ok(())
@@ -243,21 +281,6 @@ impl EdgeRuntime {
     }
 }
 
-/// Ein Cookie, das beim Wechsel von Servo nach WebView2 mitgenommen wird.
-#[derive(Clone, Debug)]
-pub struct EdgeCookie {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    pub path: String,
-    pub secure: bool,
-    pub http_only: bool,
-    /// Ablauf in Sekunden seit 1970; `None` = Sitzungs-Cookie.
-    pub expires: Option<f64>,
-    /// 0 = None, 1 = Lax, 2 = Strict
-    pub same_site: Option<u8>,
-}
-
 struct Inner {
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
@@ -272,7 +295,7 @@ fn rect((x, y, w, h): (i32, i32, u32, u32)) -> RECT {
     RECT { left: x, top: y, right: x + w as i32, bottom: y + h as i32 }
 }
 
-/// Richtet einen frisch erstellten WebView2-Tab ein: Einstellungen, Ereignisse, Cookies, Laden.
+/// Richtet einen frisch erstellten WebView2-Tab ein: Einstellungen, Ereignisse, Laden.
 fn setup(
     env: &ICoreWebView2Environment,
     controller: &ICoreWebView2Controller,
@@ -280,7 +303,6 @@ fn setup(
     state: &Rc<RefCell<PageState>>,
     shared: &Rc<EdgeShared>,
     id: u64,
-    cookies: &[EdgeCookie],
 ) -> windows::core::Result<()> {
     // SAFETY: Alle Aufrufe gehen an gültige COM-Objekte auf dem UI-Thread.
     unsafe {
@@ -303,11 +325,6 @@ fn setup(
                 let _ = p3.SetPreferredTrackingPreventionLevel(COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT);
             }
         }
-        // Bild-in-Bild: Knopf über Videos und Bedienung im kleinen Fenster.
-        webview.AddScriptToExecuteOnDocumentCreated(
-            &HSTRING::from(crate::pip::PAGE_SCRIPT),
-            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
-        )?;
         // Passwort-Skript: Vorschläge beim Klick in Login-Felder, Logins erkennen.
         webview.AddScriptToExecuteOnDocumentCreated(
             &HSTRING::from(crate::pwfill::PAGE_SCRIPT),
@@ -319,13 +336,9 @@ fn setup(
             &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                 let (Some(wv), Some(a)) = (sender, args) else { return Ok(()) };
                 let message = read(|p| a.TryGetWebMessageAsString(p));
-                if message.starts_with(crate::pwfill::PREFIX)
-                    || message.starts_with(crate::inspector::PREFIX)
-                    || message.starts_with(crate::pip::PREFIX)
-                {
+                if message.starts_with(crate::pwfill::PREFIX) {
                     let page = read(|p| wv.Source(p));
-                    sh.events.borrow_mut().push((id, EdgeEvent::Message(page, message)));
-                    sh.main.request_redraw();
+                    sh.push(id, EdgeEvent::Message(page, message));
                 }
                 Ok(())
             })),
@@ -349,7 +362,7 @@ fn setup(
                     a.SetResultFilePath(&HSTRING::from(entry.path.as_os_str()))?;
                     a.SetHandled(true)?;
                     log::info!("Download (WebView2): {uri}");
-                    let id = entry.id;
+                    let download = entry.id;
                     let report = {
                         let sh = sh.clone();
                         move |op: &ICoreWebView2DownloadOperation| {
@@ -374,7 +387,7 @@ fn setup(
                                 crate::downloads::State::Running
                             };
                             let total = (total > 0).then_some(total as u64);
-                            sh.downloads.update_edge(id, got.max(0) as u64, total, state);
+                            sh.downloads.update_edge(download, got.max(0) as u64, total, state);
                         }
                     };
                     let report2 = report.clone();
@@ -397,34 +410,16 @@ fn setup(
                         })),
                         &mut t,
                     )?;
-                    sh.download_ops.borrow_mut().insert(id, op);
+                    sh.download_ops.borrow_mut().insert(download, (id, op));
                     Ok(())
                 })),
                 &mut dl_token,
             )?;
         }
-        // Konsole der Seite über das DevTools-Protokoll mitlesen (für `vyre konsole`).
-        for event in ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"] {
-            let receiver = webview.GetDevToolsProtocolEventReceiver(&HSTRING::from(event))?;
-            let sh = shared.clone();
-            let mut t = 0i64;
-            receiver.add_DevToolsProtocolEventReceived(
-                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(a) = args else { return Ok(()) };
-                    let json = read(|p| a.ParameterObjectAsJson(p));
-                    if let Some((level, text)) = console_from_devtools(&json) {
-                        sh.events.borrow_mut().push((id, EdgeEvent::Console(level, text)));
-                        sh.main.request_redraw();
-                    }
-                    Ok(())
-                })),
-                &mut t,
-            )?;
-        }
-        webview.CallDevToolsProtocolMethod(
-            &HSTRING::from("Runtime.enable"),
-            &HSTRING::from("{}"),
-            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        // Getippte Eingaben merken, damit der Tab damit nicht einschläft.
+        webview.AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(crate::engine::TRACK_INPUT),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
         )?;
         // Fingerprinting-Schutz vor den Skripten jeder Seite.
         webview.AddScriptToExecuteOnDocumentCreated(
@@ -452,7 +447,7 @@ fn setup(
                     s.blocked = 0;
                 }
                 drop(s);
-                sh.main.request_redraw();
+                sh.wake();
                 Ok(())
             })),
             &mut token,
@@ -465,7 +460,7 @@ fn setup(
                 let url = read(|p| wv.Source(p));
                 sh.history.set_title(&url, &title);
                 st.borrow_mut().title = Some(title);
-                sh.main.request_redraw();
+                sh.wake();
                 Ok(())
             })),
             &mut token,
@@ -481,7 +476,7 @@ fn setup(
                 s.can_back = back.as_bool();
                 s.can_forward = fwd.as_bool();
                 drop(s);
-                sh.main.request_redraw();
+                sh.wake();
                 Ok(())
             })),
             &mut token,
@@ -505,7 +500,7 @@ fn setup(
                     }
                 }
                 st.borrow_mut().loading = true;
-                sh.main.request_redraw();
+                sh.wake();
                 Ok(())
             })),
             &mut token,
@@ -514,7 +509,7 @@ fn setup(
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 st.borrow_mut().loading = false;
-                sh.main.request_redraw();
+                sh.wake();
                 // HTTPS nach Umleitung gescheitert: Warnseite.
                 if let (Some(wv), Some(a)) = (&sender, &args) {
                     let mut ok = BOOL(1);
@@ -524,7 +519,7 @@ fn setup(
                         if let Ok(url) = Url::parse(&src) {
                             let upgraded = url.host_str().is_some_and(|h| sh.upgraded.borrow().contains(h));
                             if url.scheme() == "https" && upgraded {
-                                sh.events.borrow_mut().push((id, EdgeEvent::NoHttps(src)));
+                                sh.push(id, EdgeEvent::NoHttps(src));
                                 return Ok(());
                             }
                         }
@@ -533,6 +528,7 @@ fn setup(
                 if let Some(wv) = sender {
                     hide_ads(&wv, &sh.blocker);
                 }
+                sh.push(id, EdgeEvent::Loaded);
                 Ok(())
             })),
             &mut token,
@@ -544,9 +540,23 @@ fn setup(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(a) = args {
                     let uri = read(|p| a.Uri(p));
+                    let mut by_user = BOOL(0);
+                    a.IsUserInitiated(&mut by_user)?;
+                    let mut sized = BOOL(0);
+                    if let Ok(f) = a.WindowFeatures() {
+                        let _ = f.HasSize(&mut sized);
+                    }
+                    if by_user.as_bool() && sized.as_bool() {
+                        // Anmelde-Fenster („Mit … anmelden“) brauchen ihre Verbindung zur Seite:
+                        // WebView2 öffnet sie als eigenes kleines Fenster.
+                        return Ok(());
+                    }
                     a.SetHandled(true)?;
-                    sh.events.borrow_mut().push((id, EdgeEvent::OpenTab(uri)));
-                    sh.main.request_redraw();
+                    if !by_user.as_bool() {
+                        log::info!("Popup blockiert");
+                        return Ok(());
+                    }
+                    sh.push(id, EdgeEvent::OpenTab(uri));
                 }
                 Ok(())
             })),
@@ -576,8 +586,7 @@ fn setup(
                     )?;
                     a.SetResponse(&response)?;
                     st.borrow_mut().blocked += 1;
-                    sh.events.borrow_mut().push((id, EdgeEvent::Message(page.clone(), crate::inspector::blocked_message(&uri))));
-                    sh.main.request_redraw();
+                    sh.wake();
                 }
                 Ok(())
             })),
@@ -597,10 +606,9 @@ fn setup(
                 let mut vk = 0u32;
                 a.VirtualKey(&mut vk)?;
                 let mods = current_modifiers();
-                if let Some(key) = shortcut_key(vk, mods) {
+                if let Some(key) = shortcut(vk, mods) {
                     a.SetHandled(true)?;
-                    sh.events.borrow_mut().push((id, EdgeEvent::Shortcut(key, mods)));
-                    sh.main.request_redraw();
+                    sh.push(id, EdgeEvent::Shortcut(key));
                 }
                 Ok(())
             })),
@@ -609,44 +617,30 @@ fn setup(
         let sh = shared.clone();
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                sh.events.borrow_mut().push((id, EdgeEvent::Focused));
-                sh.main.request_redraw();
+                sh.push(id, EdgeEvent::Focused);
                 Ok(())
             })),
             &mut token,
         )?;
 
-        // Cookies aus Servo mitnehmen, damit man angemeldet bleibt.
-        if !cookies.is_empty() {
-            if let Ok(cm) = webview.cast::<ICoreWebView2_2>().and_then(|w| w.CookieManager()) {
-                for c in cookies {
-                    let Ok(cookie) = cm.CreateCookie(
-                        &HSTRING::from(c.name.as_str()),
-                        &HSTRING::from(c.value.as_str()),
-                        &HSTRING::from(c.domain.as_str()),
-                        &HSTRING::from(c.path.as_str()),
-                    ) else {
-                        continue;
-                    };
-                    let _ = cookie.SetIsSecure(c.secure);
-                    let _ = cookie.SetIsHttpOnly(c.http_only);
-                    if let Some(e) = c.expires {
-                        let _ = cookie.SetExpires(e);
-                    }
-                    let kind = match c.same_site {
-                        Some(0) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
-                        Some(1) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
-                        Some(2) => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
-                        _ => None,
-                    };
-                    if let Some(k) = kind {
-                        let _ = cookie.SetSameSite(k);
-                    }
-                    let _ = cm.AddOrUpdateCookie(&cookie);
+        // Der Prozess der Seite kann abstürzen (z. B. bei Speichermangel).
+        let sh = shared.clone();
+        webview.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                if let Some(a) = args {
+                    a.ProcessFailedKind(&mut kind)?;
                 }
-                log::info!("{} Cookies an WebView2 übergeben", cookies.len());
-            }
-        }
+                log::warn!("WebView2-Prozess beendet ({})", kind.0);
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                {
+                    sh.push(id, EdgeEvent::Broken);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
 
         *inner.controller.borrow_mut() = Some(controller.clone());
         *inner.webview.borrow_mut() = Some(webview.clone());
@@ -658,37 +652,6 @@ fn setup(
         }
     }
     Ok(())
-}
-
-/// Macht aus einem DevTools-Ereignis (consoleAPICalled / exceptionThrown) Stufe und Text.
-fn console_from_devtools(json: &str) -> Option<(String, String)> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    if let Some(details) = v.get("exceptionDetails") {
-        let text = details
-            .get("exception")
-            .and_then(|e| e.get("description"))
-            .and_then(|d| d.as_str())
-            .or_else(|| details.get("text").and_then(|t| t.as_str()))
-            .unwrap_or("Fehler");
-        return Some(("fehler".into(), text.to_string()));
-    }
-    let level = match v.get("type")?.as_str()? {
-        "error" | "assert" => "fehler",
-        "warning" => "warnung",
-        "debug" | "trace" => "debug",
-        _ => "info",
-    };
-    let parts: Vec<String> = v
-        .get("args")?
-        .as_array()?
-        .iter()
-        .map(|a| match a.get("value") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(other) => other.to_string(),
-            None => a.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string(),
-        })
-        .collect();
-    Some((level.into(), parts.join(" ")))
 }
 
 fn request_kind(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
@@ -706,7 +669,7 @@ fn request_kind(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
     }
 }
 
-/// Ausblend-Regeln wie in Servo: seitenspezifisch und nach Klassen/IDs der Seite.
+/// Ausblend-Regeln: seitenspezifisch und nach Klassen/IDs der Seite.
 fn hide_ads(webview: &ICoreWebView2, blocker: &Arc<Blocker>) {
     let page = read(|p| unsafe { webview.Source(p) });
     let Some(c) = blocker.cosmetic(&page) else { return };
@@ -755,46 +718,90 @@ fn run_script(webview: &ICoreWebView2, script: &str, done: impl FnOnce(String) +
     let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), &handler) };
 }
 
-fn current_modifiers() -> ModifiersState {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+pub fn current_modifiers() -> Mods {
     // SAFETY: GetKeyState liest nur den Tastaturzustand des Threads.
     let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
-    let mut m = ModifiersState::empty();
-    if down(VK_CONTROL.0) {
-        m |= ModifiersState::CONTROL;
-    }
-    if down(VK_SHIFT.0) {
-        m |= ModifiersState::SHIFT;
-    }
-    if down(VK_MENU.0) {
-        m |= ModifiersState::ALT;
-    }
-    m
+    Mods { ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: down(VK_MENU.0) }
+}
+
+/// Tastenkürzel des Browsers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Address,
+    Reload,
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    NextTab,
+    PrevTab,
+    /// Tab 0 … 7; 8 = letzter Tab.
+    Tab(usize),
+    Sidebar,
+    Favorite,
+    History,
+    Downloads,
+    Private,
+    Sleep,
+    Back,
+    Forward,
 }
 
 /// Übersetzt eine Taste in ein Browser-Kürzel, wenn sie eines ist.
-fn shortcut_key(vk: u32, mods: ModifiersState) -> Option<Key> {
-    let vk16 = vk as u16;
-    let key = match vk16 {
-        0x30..=0x39 | 0x41..=0x5A => {
-            let c = char::from_u32(vk)?.to_ascii_lowercase();
-            Key::Character(SmolStr::new(c.to_string()))
-        }
-        v if v == VK_TAB.0 => Key::Named(NamedKey::Tab),
-        v if v == VK_F2.0 => Key::Named(NamedKey::F2),
-        v if v == VK_F3.0 => Key::Named(NamedKey::F3),
-        v if v == VK_F5.0 => Key::Named(NamedKey::F5),
-        v if v == VK_F6.0 => Key::Named(NamedKey::F6),
-        v if v == VK_LEFT.0 => Key::Named(NamedKey::ArrowLeft),
-        v if v == VK_RIGHT.0 => Key::Named(NamedKey::ArrowRight),
-        v if v == VK_DELETE.0 => Key::Named(NamedKey::Delete),
-        _ => return None,
-    };
-    crate::keys::is_browser_shortcut(&key, mods).then_some(key)
+pub fn shortcut(vk: u32, m: Mods) -> Option<Shortcut> {
+    use Shortcut::*;
+    // AltGr kommt als Strg+Alt an und ist kein Kürzel.
+    if m.ctrl && m.alt {
+        return None;
+    }
+    let key = u16::try_from(vk).ok()?;
+    if key == VK_F5.0 {
+        return Some(Reload);
+    }
+    if key == VK_F6.0 {
+        return Some(Address);
+    }
+    if m.alt {
+        return match key {
+            k if k == VK_LEFT.0 => Some(Back),
+            k if k == VK_RIGHT.0 => Some(Forward),
+            _ => None,
+        };
+    }
+    if !m.ctrl {
+        return None;
+    }
+    if key == VK_TAB.0 {
+        return Some(if m.shift { PrevTab } else { NextTab });
+    }
+    if key == VK_DELETE.0 {
+        return m.shift.then_some(History);
+    }
+    match (char::from_u32(vk)?, m.shift) {
+        ('T', true) => Some(ReopenTab),
+        ('N', true) => Some(Private),
+        ('Z', true) => Some(Sleep),
+        ('R', _) => Some(Reload),
+        ('L', false) => Some(Address),
+        ('T', false) => Some(NewTab),
+        ('W', false) => Some(CloseTab),
+        ('B', false) => Some(Sidebar),
+        ('D', false) => Some(Favorite),
+        ('H', false) => Some(History),
+        ('J', false) => Some(Downloads),
+        (c @ '1'..='9', false) => Some(Tab(c as usize - '1' as usize)),
+        _ => None,
+    }
 }
 
-/// Ein Tab, der mit WebView2 läuft.
+/// Ein wacher Tab.
 pub struct EdgeView {
-    pub state: Rc<RefCell<PageState>>,
     inner: Rc<Inner>,
 }
 
@@ -819,6 +826,19 @@ impl EdgeView {
         }
     }
 
+    pub fn stop(&self) {
+        if let Some(wv) = self.webview() {
+            let _ = unsafe { wv.Stop() };
+        }
+    }
+
+    /// Das Hauptfenster hat sich bewegt (für Aufklapplisten der Seite).
+    pub fn moved(&self) {
+        if let Some(c) = self.inner.controller.borrow().as_ref() {
+            let _ = unsafe { c.NotifyParentWindowPositionChanged() };
+        }
+    }
+
     pub fn go_back(&self) {
         if let Some(wv) = self.webview() {
             let _ = unsafe { wv.GoBack() };
@@ -840,25 +860,40 @@ impl EdgeView {
         }
     }
 
-    /// Zieht den Tab in ein anderes Fenster um (Bild-in-Bild und zurück) und zeigt ihn dort.
-    pub fn reparent(&self, parent: HWND, bounds: (i32, i32, u32, u32)) {
-        self.inner.bounds.set(bounds);
-        self.inner.visible.set(true);
-        if let Some(c) = self.inner.controller.borrow().as_ref() {
-            // SAFETY: gültige COM-Objekte und Fenster auf dem UI-Thread.
-            unsafe {
-                let _ = c.SetParentWindow(parent);
-                let _ = c.SetBounds(rect(bounds));
-                let _ = c.SetIsVisible(true);
-            }
-        }
-    }
-
     pub fn set_visible(&self, visible: bool) {
         self.inner.visible.set(visible);
         if let Some(c) = self.inner.controller.borrow().as_ref() {
             let _ = unsafe { c.SetIsVisible(visible) };
         }
+        // Im Hintergrund soll die Seite ihren Speicher sofort verkleinern.
+        if let Some(wv) = self.webview().and_then(|w| w.cast::<ICoreWebView2_19>().ok()) {
+            let level = if visible {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            };
+            let _ = unsafe { wv.SetMemoryUsageTargetLevel(level) };
+        }
+    }
+
+    /// Vor- und Zurück-Liste der Seite als JSON (`Page.getNavigationHistory`).
+    pub fn navigation_history(&self, done: impl FnOnce(String) + 'static) {
+        let Some(wv) = self.webview() else { return done(String::new()) };
+        let mut done = Some(done);
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
+            if let Some(d) = done.take() {
+                d(json);
+            }
+            Ok(())
+        }));
+        // SAFETY: gültiges WebView2-Objekt auf dem UI-Thread.
+        let _ = unsafe {
+            wv.CallDevToolsProtocolMethod(&HSTRING::from("Page.getNavigationHistory"), &HSTRING::from("{}"), &handler)
+        };
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.inner.webview.borrow().is_some()
     }
 
     /// Spielt die Seite gerade Ton ab?
@@ -899,31 +934,20 @@ impl Drop for EdgeView {
     }
 }
 
-/// Holt die Cookies einer Adresse aus Servo, um sie WebView2 mitzugeben.
-pub fn cookies_from_servo(servo: &servo::Servo, url: &Url) -> Vec<EdgeCookie> {
-    let host = url.host_str().unwrap_or_default().to_string();
-    servo
-        .site_data_manager()
-        .cookies_for_url(url.clone(), servo::CookieSource::HTTP)
-        .into_iter()
-        .map(|c| EdgeCookie {
-            name: c.name().to_string(),
-            value: c.value().to_string(),
-            domain: c.domain().map(str::to_string).unwrap_or_else(|| host.clone()),
-            path: c.path().unwrap_or("/").to_string(),
-            secure: c.secure().unwrap_or(false),
-            http_only: c.http_only().unwrap_or(false),
-            expires: c.expires_datetime().map(|t| t.unix_timestamp() as f64),
-            same_site: c.same_site().map(|s| {
-                if s.is_strict() {
-                    2
-                } else if s.is_lax() {
-                    1
-                } else {
-                    0
-                }
-            }),
-        })
-        .collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn kuerzel() {
+        let m = |ctrl, shift, alt| Mods { ctrl, shift, alt };
+        assert_eq!(shortcut('T' as u32, m(true, false, false)), Some(Shortcut::NewTab));
+        assert_eq!(shortcut('T' as u32, m(true, true, false)), Some(Shortcut::ReopenTab));
+        assert_eq!(shortcut('C' as u32, m(true, false, false)), None);
+        assert_eq!(shortcut('T' as u32, m(false, false, false)), None);
+        assert_eq!(shortcut('9' as u32, m(true, false, false)), Some(Shortcut::Tab(8)));
+        assert_eq!(shortcut(VK_LEFT.0 as u32, m(false, false, true)), Some(Shortcut::Back));
+        // AltGr+L auf manchen Tastaturen.
+        assert_eq!(shortcut('L' as u32, m(true, false, true)), None);
+    }
+}

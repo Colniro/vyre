@@ -1,28 +1,17 @@
 [package]
 name = "vyre"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
-description = "Vyre - ein schlanker Browser in Rust auf Basis von Servo"
+description = "Vyre - ein Browser für Windows, der so wenig Arbeitsspeicher wie möglich braucht"
 
 [dependencies]
-servo = "0.8.0"
-winit = "0.30.13"
-wgpu = "30"
-glyphon = "0.12"
-pollster = "0.4"
-euclid = "0.22"
-dpi = "0.1"
 url = "2.5"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
-arboard = "3"
-log = "0.4"
-env_logger = "0.11"
-# Ohne "single-thread", damit die Filter im Hintergrund gebaut werden können.
+log = { version = "0.4", features = ["std"] }
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
-ureq = "3"
-http = "1"
+# TLS von Windows (Schannel) statt einer eigenen Krypto-Bibliothek.
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde_json = "1"
 aes-gcm = "0.10"
@@ -35,40 +24,46 @@ sha1 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 csv = "1"
-rfd = "0.18"
-
-[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false }
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
-windows-core = "0.62"
-windows-sys = { version = "0.61", features = [
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Security_Cryptography",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Pipes",
-    "Win32_System_Registry",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security",
+] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = true
 
-# Schnelle Builds zum Ausprobieren: optimiert, aber ohne den langsamen letzten Optimierungsschritt.
-# cargo run --profile fast
+# Schnelle Builds zum Ausprobieren: cargo run --profile fast
 [profile.fast]
 inherits = "release"
 lto = false
 codegen-units = 256
 incremental = true
+strip = false
 debug = "line-tables-only"
-
-# Debug-Builds mit optimierten Abhängigkeiten (Servo ist unoptimiert unbrauchbar langsam).
-[profile.dev.package."*"]
-opt-level = 2

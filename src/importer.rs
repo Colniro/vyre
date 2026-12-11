@@ -27,17 +27,6 @@ pub enum Source {
 impl Source {
     pub const ALL: [Source; 6] = [Source::Chrome, Source::Edge, Source::Brave, Source::Firefox, Source::Zen, Source::Csv];
 
-    pub fn id(self) -> &'static str {
-        match self {
-            Source::Chrome => "chrome",
-            Source::Edge => "edge",
-            Source::Brave => "brave",
-            Source::Firefox => "firefox",
-            Source::Zen => "zen",
-            Source::Csv => "csv",
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Source::Chrome => "Chrome",
@@ -47,10 +36,6 @@ impl Source {
             Source::Zen => "Zen",
             Source::Csv => "CSV-Datei",
         }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.id() == id)
     }
 
     fn dir(self) -> Option<PathBuf> {

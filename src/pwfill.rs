@@ -1,8 +1,7 @@
 //! Ausfüllen von Login-Formularen: ein kleines Skript in jeder Seite und die Nachrichten
 //! zwischen Seite und Vyre.
 //!
-//! Die Seite meldet sich über `console.log` (Servo) bzw. `chrome.webview.postMessage`
-//! (WebView2) mit Nachrichten, die mit `__vyre_pw:` beginnen:
+//! Die Seite meldet sich über `chrome.webview.postMessage` mit Nachrichten, die mit `__vyre_pw:` beginnen:
 //! - `focus`: man hat in ein Login-Feld geklickt → Vyre schickt die Benutzernamen für die Seite
 //! - `fill:<id>`: man hat ein Konto gewählt → Vyre füllt Benutzername und Passwort aus
 //! - `submit:<json>`: ein Login wurde abgeschickt → Vyre bietet an, es zu speichern
@@ -52,13 +51,12 @@ pub fn fill_script(username: &str, password: &str) -> String {
     format!("window.__vyreFill&&window.__vyreFill({},{})", js_string(username), js_string(password))
 }
 
-/// Läuft in jeder Seite (Servo: Nutzer-Skript, WebView2: vor dem Dokument).
+/// Läuft in jeder Seite vor deren eigenen Skripten.
 pub const PAGE_SCRIPT: &str = r#"(function () {
   if (window.__vyrePw) return; window.__vyrePw = true;
   function send(m) {
     try {
-      if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(m);
-      else console.log(m);
+      window.chrome.webview.postMessage(m);
     } catch (e) {}
   }
   var box = null, target = null;

@@ -1,13 +1,34 @@
 //! Einstellungen, die einen Neustart überleben: `%LOCALAPPDATA%\Vyre\einstellungen.txt`.
 //!
 //! Einfaches `schlüssel = wert`-Format, damit man die Datei auch von Hand bearbeiten kann.
-//! Die Einstellungen werden zwischen Hauptthread und Servos Netzwerk-Threads geteilt
-//! (die `vyre://`-Seiten ändern Kacheln und Suchmaschine), daher [`Shared`].
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::ui::SidebarMode;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarMode {
+    /// Immer sichtbar, die Seite steht daneben.
+    Pinned,
+    /// Eingeklappt; fährt über die Seite, wenn die Maus am linken Rand ist.
+    Hover,
+}
+
+impl SidebarMode {
+    fn name(self) -> &'static str {
+        match self {
+            SidebarMode::Pinned => "fest",
+            SidebarMode::Hover => "hover",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "fest" => Some(SidebarMode::Pinned),
+            "hover" => Some(SidebarMode::Hover),
+            _ => None,
+        }
+    }
+}
 
 /// Eine Kachel auf der Neuer-Tab-Seite.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,7 +38,7 @@ pub struct Tile {
 }
 
 impl Tile {
-    fn new(title: &str, url: &str) -> Self {
+    pub fn new(title: &str, url: &str) -> Self {
         Self { title: title.into(), url: url.into() }
     }
 }
@@ -34,8 +55,12 @@ pub struct Settings {
     /// Woher Updates kommen: leer = GitHub-Releases, `aus` = keine automatische Prüfung,
     /// sonst eine Adresse oder ein Pfad zu einer update.json.
     pub updates: String,
-    /// Platz des Bild-in-Bild-Fensters: x, y, Breite, Höhe (physische Pixel).
-    pub pip_rect: Option<[i32; 4]>,
+    /// Nach so vielen Sekunden im Hintergrund wird ein Tab entladen (0 = nie).
+    pub sleep_after: u32,
+    /// Grafikkarte für Webseiten benutzen. Ohne sie braucht WebView2 deutlich weniger Speicher.
+    pub gpu: bool,
+    /// Fenster: x, y, Breite, Höhe (physische Pixel), 1 = maximiert.
+    pub window: Option<[i32; 5]>,
 }
 
 fn default_tiles() -> Vec<Tile> {
@@ -45,7 +70,6 @@ fn default_tiles() -> Vec<Tile> {
         Tile::new("YouTube", "https://www.youtube.com/"),
         Tile::new("Reddit", "https://www.reddit.com/"),
         Tile::new("OpenStreetMap", "https://www.openstreetmap.org/"),
-        Tile::new("Servo", "https://servo.org/"),
     ]
 }
 
@@ -58,16 +82,15 @@ impl Default for Settings {
             tiles: default_tiles(),
             http_allowed: Vec::new(),
             updates: String::new(),
-            pip_rect: None,
+            sleep_after: 30,
+            gpu: true,
+            window: None,
         }
     }
 }
 
 fn path() -> PathBuf {
-    crate::engine::profile_dir()
-        .parent()
-        .map(|p| p.join("einstellungen.txt"))
-        .unwrap_or_else(|| PathBuf::from("einstellungen.txt"))
+    crate::engine::data_dir().join("einstellungen.txt")
 }
 
 impl Settings {
@@ -108,12 +131,18 @@ impl Settings {
                         .collect();
                 }
                 "updates" => s.updates = value.to_string(),
-                "bild_in_bild" => {
+                "schlafen_nach" => s.sleep_after = value.parse().unwrap_or(30),
+                "grafikkarte" => s.gpu = value != "aus",
+                "fenster" => {
                     let n: Vec<i32> = value.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                    if n.len() == 4 && n[2] > 0 && n[3] > 0 {
-                        s.pip_rect = Some([n[0], n[1], n[2], n[3]]);
+                    if let Ok(w) = <[i32; 5]>::try_from(n) {
+                        if w[2] > 200 && w[3] > 200 {
+                            s.window = Some(w);
+                        }
                     }
                 }
+                // Aus früheren Versionen.
+                "bild_in_bild" => {}
                 "kacheln" => tiles_set = true,
                 "kachel" => {
                     if let Some((title, url)) = value.split_once('|') {
@@ -140,8 +169,12 @@ impl Settings {
         t += &format!("http_erlaubt = {}\n", self.http_allowed.join(", "));
         t += "# Updates: leer = GitHub, aus = nicht automatisch prüfen, sonst Adresse einer update.json\n";
         t += &format!("updates = {}\n", self.updates);
-        if let Some([x, y, w, h]) = self.pip_rect {
-            t += &format!("# Bild-in-Bild-Fenster: x, y, Breite, Höhe\nbild_in_bild = {x}, {y}, {w}, {h}\n");
+        t += "# Sekunden im Hintergrund, bis ein Tab entladen wird (0 = nie)\n";
+        t += &format!("schlafen_nach = {}\n", self.sleep_after);
+        t += "# Grafikkarte für Webseiten: an oder aus (aus spart Speicher, Videos rechnet der Prozessor)\n";
+        t += &format!("grafikkarte = {}\n", if self.gpu { "an" } else { "aus" });
+        if let Some([x, y, w, h, m]) = self.window {
+            t += &format!("fenster = {x}, {y}, {w}, {h}, {m}\n");
         }
         t += "# Kacheln der Neuer-Tab-Seite: kachel = Titel | Adresse\nkacheln = eigene\n";
         for tile in &self.tiles {
@@ -165,18 +198,13 @@ impl Settings {
 #[derive(Clone)]
 pub struct Shared {
     inner: Arc<Mutex<Settings>>,
-    /// `false` in Tests: Änderungen nicht in die echte Datei schreiben.
+    /// `false` im privaten Fenster: Änderungen nicht speichern.
     persist: bool,
 }
 
 impl Shared {
-    pub fn load() -> Self {
-        Self { inner: Arc::new(Mutex::new(Settings::load())), persist: true }
-    }
-
-    #[cfg(test)]
-    pub fn for_tests() -> Self {
-        Self { inner: Arc::new(Mutex::new(Settings::default())), persist: false }
+    pub fn load(persist: bool) -> Self {
+        Self { inner: Arc::new(Mutex::new(Settings::load())), persist }
     }
 
     pub fn get(&self) -> MutexGuard<'_, Settings> {
@@ -193,11 +221,6 @@ impl Shared {
         }
     }
 
-    pub fn save(&self) {
-        if self.persist {
-            self.get().save();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -213,7 +236,9 @@ mod tests {
             tiles: vec![Tile::new("A | B", "https://a.de/")],
             http_allowed: vec!["alt.de".into()],
             updates: "aus".into(),
-            pip_rect: Some([10, -20, 480, 270]),
+            sleep_after: 120,
+            gpu: false,
+            window: Some([10, -20, 1280, 800, 1]),
         };
         let back = Settings::parse(&s.to_text());
         assert_eq!(back.sidebar, SidebarMode::Hover);
@@ -222,7 +247,9 @@ mod tests {
         assert_eq!(back.tiles, [Tile::new("A / B", "https://a.de/")]);
         assert_eq!(back.http_allowed, ["alt.de"]);
         assert_eq!(back.updates, "aus");
-        assert_eq!(back.pip_rect, Some([10, -20, 480, 270]));
+        assert_eq!(back.sleep_after, 120);
+        assert!(!back.gpu);
+        assert_eq!(back.window, Some([10, -20, 1280, 800, 1]));
     }
 
     #[test]

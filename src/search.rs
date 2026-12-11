@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn eingaben_werden_zu_urls() {
         let ddg = None;
-        assert_eq!(resolve_input("servo.org", ddg).unwrap().as_str(), "https://servo.org/");
+        assert_eq!(resolve_input("rust-lang.org", ddg).unwrap().as_str(), "https://rust-lang.org/");
         assert_eq!(resolve_input("https://a.b/c", ddg).unwrap().as_str(), "https://a.b/c");
         assert_eq!(resolve_input("localhost:8080", ddg).unwrap().as_str(), "http://localhost:8080/");
         assert_eq!(resolve_input("vyre://neuer-tab", ddg).unwrap().as_str(), "vyre://neuer-tab");

@@ -1,16 +1,6 @@
-//! Datenschutz: nur HTTPS, Drittanbieter-Cookies wegräumen, Fingerprinting erschweren,
-//! unauffällige Browser-Kennung.
-
-use std::collections::HashSet;
+//! Datenschutz: nur HTTPS und Fingerprinting erschweren.
 
 use url::{Host, Url};
-
-/// Vyre gibt sich als Firefox ESR aus: verbreitet und unauffällig. "Servo" wäre selten und damit
-/// gut wiedererkennbar.
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
-
-/// Titel von Servos eigener Fehlerseite, wenn eine Seite nicht geladen werden konnte.
-pub const SERVO_ERROR_TITLE: &str = "Error loading page";
 
 /// Lokale Adressen bekommen kein erzwungenes HTTPS (Entwicklungsserver, Router).
 pub fn is_local(url: &Url) -> bool {
@@ -40,19 +30,6 @@ pub fn upgrade(url: &Url, allowed: &[String]) -> Option<Url> {
         let _ = https.set_port(None);
     }
     Some(https)
-}
-
-/// Welche Seiten mit Cookies sind Drittanbieter? Alles, was weder im Verlauf noch in einem offenen
-/// Tab vorkommt. `sites` sind Servos Seitennamen (meist die registrierbare Domain, z. B. "google.com").
-pub fn third_party_sites(sites: &[String], visited_hosts: &HashSet<String>) -> Vec<String> {
-    sites
-        .iter()
-        .filter(|site| {
-            let site = site.trim_start_matches('.').to_ascii_lowercase();
-            !visited_hosts.iter().any(|h| h == &site || h.ends_with(&format!(".{site}")))
-        })
-        .cloned()
-        .collect()
 }
 
 /// Läuft vor den Skripten jeder Seite: einheitliche Gerätewerte, leicht verrauschtes Auslesen von
@@ -136,12 +113,5 @@ mod tests {
         assert!(upgrade(&u("http://fritz.box.local/"), &[]).is_none());
         assert!(upgrade(&u("http://router/"), &[]).is_none());
         assert!(upgrade(&u("http://www.alt.de/"), &["alt.de".into()]).is_none());
-    }
-
-    #[test]
-    fn drittanbieter_erkennen() {
-        let visited: HashSet<String> = ["de.wikipedia.org", "www.spiegel.de"].iter().map(|s| s.to_string()).collect();
-        let sites: Vec<String> = ["wikipedia.org", "spiegel.de", "doubleclick.net", ".adnxs.com"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(third_party_sites(&sites, &visited), ["doubleclick.net", ".adnxs.com"]);
     }
 }

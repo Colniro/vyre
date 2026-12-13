@@ -4,7 +4,7 @@
 //! [`wndproc`] manchmal verschachtelt auf, während er gerade benutzt wird. Solche Aufrufe gehen
 //! an `DefWindowProcW` oder werden als eigene Nachricht nachgeholt.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -33,11 +33,11 @@ use crate::history::{Favorite, Store};
 use crate::importer::{self, Imported, Source};
 use crate::pages::{self, Page, Row};
 use crate::paint::{Painter, Rect};
-use crate::session::Session;
+use crate::session::{Group, Session};
 use crate::settings::{Shared as Settings, SidebarMode, Tile};
 use crate::update::{self, Manifest};
 use crate::vault::{Vault, origin_of};
-use crate::view::{self, Hit, Layout};
+use crate::view::{self, Hit, Layout, SideRow, Slot};
 
 /// Es gibt Neues: von WebView2, einem Hintergrund-Thread oder einem Download.
 pub const WM_EVENTS: u32 = WM_APP + 1;
@@ -50,8 +50,15 @@ const WM_MENU: u32 = WM_APP + 4;
 
 const TIMER_SLEEP: usize = 1;
 const TIMER_OVERLAY: usize = 2;
+/// Fragt im Hover-Modus ab, ob die Maus am linken Rand ist (über der Seite kommen keine
+/// Mausmeldungen an).
+const TIMER_EDGE: usize = 3;
 const ID_ADDRESS: usize = 10;
 const ID_SEARCH: usize = 11;
+const ID_RENAME: usize = 12;
+/// So lange muss die Maus in der Zone am Rand bleiben, bis die Leiste ausfährt (direkt am
+/// Fensterrand sofort).
+const EDGE_DELAY: Duration = Duration::from_millis(120);
 
 /// So lange darf ein Tab wach bleiben, der gerade Eingaben oder Ton hat, bis zur nächsten Prüfung.
 const RETRY: Duration = Duration::from_secs(60);
@@ -75,6 +82,10 @@ pub enum Act {
     SelectTab(u64),
     CloseTab(u64),
     OpenFavorite(String),
+    /// Kopf des obersten Abschnitts („Main“): nur fürs Rechtsklick-Menü.
+    MainHeader,
+    /// Kopf einer Gruppe: auf- oder zuklappen.
+    ToggleGroup(u32),
     OpenPage(&'static str),
     Go(String),
     Suggestion(usize),
@@ -140,6 +151,11 @@ pub struct Tab {
     /// Scrollposition, die nach dem Aufwachen wiederhergestellt wird.
     scroll: Option<(i64, i64)>,
     crashes: u8,
+    /// Die farbige Gruppe, in der der Tab liegt.
+    pub group: Option<u32>,
+    /// Der Eintrag in „Main“, zu dem der Tab gehört (seine Adresse dort). Solche Tabs stehen
+    /// nur oben in „Main“, nicht noch einmal in der Liste.
+    pub main: Option<String>,
 }
 
 impl Tab {
@@ -215,6 +231,15 @@ fn later(item: Later) {
 enum Menu {
     Tab(u64),
     Favorite(String),
+    Group(u32),
+    MainHeader,
+}
+
+/// Was gerade umbenannt wird.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rename {
+    Main,
+    Group(u32),
 }
 
 pub struct App {
@@ -235,7 +260,20 @@ pub struct App {
     pub mouse: Option<(Surface, (f32, f32))>,
     pressed: Option<Act>,
     dragging: Option<u64>,
+    /// Ein Eintrag aus „Main“ wird gezogen: seine Adresse, ob er dort verschoben wurde und
+    /// wohin er außerhalb abgelegt würde.
+    dragging_main: Option<(String, bool, Option<Slot>)>,
+    /// Ein gezogener Tab ist über „Main“ (wird dort angepinnt).
+    pub drop_main: bool,
     menu: Option<Menu>,
+    /// Die Zeilen der Seitenleiste beim letzten Zeichnen und ihre ganze Höhe.
+    pub side_rows: RefCell<Vec<SideRow>>,
+    pub side_height: Cell<f32>,
+    pub groups: Vec<Group>,
+    rename: HWND,
+    renaming: Option<Rename>,
+    /// Seit wann die Maus in der Zone am linken Rand ist (Hover-Modus).
+    edge_since: Option<Instant>,
 
     pub tabs: Vec<Tab>,
     pub active: u64,
@@ -399,7 +437,7 @@ impl App {
         let _ = std::fs::create_dir_all(&dir);
         let theme = if private { &view::PRIVATE } else { &view::DARK };
         // SAFETY: Fenster werden auf dem UI-Thread angelegt, der sie auch benutzt.
-        let (overlay, popup, address, search, edit_brush) = unsafe {
+        let (overlay, popup, address, search, rename, edit_brush) = unsafe {
             let window = |ex: WINDOW_EX_STYLE| {
                 CreateWindowExW(
                     ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -440,6 +478,7 @@ impl App {
                 window(WINDOW_EX_STYLE(0))?,
                 edit(ID_ADDRESS, w!("Suchen oder Adresse eingeben"))?,
                 edit(ID_SEARCH, w!("Suchen"))?,
+                edit(ID_RENAME, w!("Name"))?,
                 CreateSolidBrush(COLORREF(theme.surface.colorref())),
             )
         };
@@ -473,6 +512,14 @@ impl App {
             popup,
             address,
             search,
+            rename,
+            renaming: None,
+            edge_since: None,
+            dragging_main: None,
+            drop_main: false,
+            side_rows: RefCell::new(Vec::new()),
+            side_height: Cell::new(0.0),
+            groups: Vec::new(),
             painter: Painter::new()?,
             font: HFONT::default(),
             edit_brush,
@@ -517,11 +564,16 @@ impl App {
         self.set_scale();
         if !self.private {
             if let Some(s) = Session::load(&crate::session::path()) {
-                for url in &s.urls {
+                for (url, group) in &s.tabs {
                     self.add_tab(url);
+                    if let Some(tab) = self.tabs.last_mut() {
+                        tab.group = *group;
+                    }
                 }
+                self.groups = s.groups;
                 self.active = self.tabs[s.active.min(self.tabs.len() - 1)].id;
             }
+            self.link_main();
         }
         match input.as_deref().and_then(|i| self.resolve(i)) {
             Some(url) => self.active = self.add_tab(url.as_str()),
@@ -530,6 +582,7 @@ impl App {
         }
         self.measure();
         self.show_active();
+        self.watch_edge();
         let source = self.settings.get().updates.clone();
         if !self.private && source != "aus" && update::due() {
             self.check_update(false);
@@ -556,7 +609,7 @@ impl App {
                 0,
                 w!("Segoe UI Variable Text"),
             );
-            for edit in [self.address, self.search] {
+            for edit in [self.address, self.search, self.rename] {
                 SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             }
             let old = std::mem::replace(&mut self.font, font);
@@ -604,6 +657,8 @@ impl App {
             forward: Vec::new(),
             scroll: None,
             crashes: 0,
+            group: None,
+            main: None,
         });
         id
     }
@@ -799,6 +854,7 @@ impl App {
         }
         self.unload(id);
         self.tabs.remove(i);
+        self.prune_groups();
         if id == self.active {
             let next = self.tabs[i.min(self.tabs.len() - 1)].id;
             self.active = next;
@@ -813,8 +869,12 @@ impl App {
         if self.private || self.tabs.is_empty() {
             return;
         }
-        let urls = self.tabs.iter().map(|t| t.url().map_or_else(|| pages::NEW_TAB.into(), String::from)).collect();
-        Session { urls, active: self.index() }.save(&crate::session::path());
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| (t.url().map_or_else(|| pages::NEW_TAB.into(), String::from), t.group))
+            .collect();
+        Session { tabs, active: self.index(), groups: self.groups.clone() }.save(&crate::session::path());
     }
 
     // ------------------------------------------------------------ Schlafen
@@ -1167,6 +1227,7 @@ impl App {
                 self.settings.update(|s| s.sidebar = mode);
                 self.close_overlay();
                 self.relayout();
+                self.watch_edge();
             }
             Act::Favorite => {
                 let (url, title) = (self.tab().url(), self.tab().title());
@@ -1196,13 +1257,32 @@ impl App {
             Act::SelectTab(id) => self.activate(id),
             Act::CloseTab(id) => self.close_tab(id),
             Act::OpenFavorite(url) => {
-                // Schon offen? Dann dorthin wechseln statt doppelt laden.
-                let open = self.tabs.iter().find(|t| t.url().is_some_and(|u| u.as_str() == url)).map(|t| t.id);
-                match open {
-                    Some(id) => self.activate(id),
-                    None if self.tab().page() == Some(Page::NewTab) => self.go(&url),
-                    None => self.open_tab(&url, false),
+                // Sein Tab ist offen? Dann dorthin wechseln statt doppelt laden.
+                let linked = self.tabs.iter().find(|t| t.main.as_deref() == Some(url.as_str())).map(|t| t.id);
+                let same = || self.tabs.iter().find(|t| t.main.is_none() && t.url().is_some_and(|u| u.as_str() == url)).map(|t| t.id);
+                let id = match linked.or_else(same) {
+                    Some(id) => id,
+                    None if self.tab().page() == Some(Page::NewTab) => {
+                        let id = self.active;
+                        self.go(&url);
+                        id
+                    }
+                    None => self.add_tab(&url),
+                };
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.main = Some(url);
+                    tab.group = None;
                 }
+                self.prune_groups();
+                self.activate(id);
+            }
+            Act::MainHeader => {}
+            Act::ToggleGroup(id) => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                    g.collapsed = !g.collapsed;
+                }
+                self.save_session();
+                self.redraw();
             }
             Act::OpenPage(url) => {
                 let page = Url::parse(url).ok().and_then(|u| Page::of(&u));
@@ -1328,8 +1408,230 @@ impl App {
         if self.private {
             return;
         }
-        self.history.toggle_favorite(url, title);
+        let pinned = self.history.toggle_favorite(url, title);
         self.favorites = self.history.favorites();
+        if pinned {
+            // Der offene Tab dazu wandert nach „Main“.
+            if !self.tabs.iter().any(|t| t.main.as_deref() == Some(url))
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.url().is_some_and(|u| u.as_str() == url))
+            {
+                tab.main = Some(url.to_string());
+                tab.group = None;
+            }
+        } else {
+            for tab in self.tabs.iter_mut().filter(|t| t.main.as_deref() == Some(url)) {
+                tab.main = None;
+            }
+        }
+        self.prune_groups();
+        self.save_session();
+    }
+
+    /// Nach dem Start: offene Tabs mit der Adresse eines Eintrags in „Main“ gehören dorthin.
+    fn link_main(&mut self) {
+        for f in &self.favorites {
+            if self.tabs.iter().any(|t| t.main.as_deref() == Some(f.url.as_str())) {
+                continue;
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.main.is_none() && t.url().is_some_and(|u| u.as_str() == f.url)) {
+                tab.main = Some(f.url.clone());
+                tab.group = None;
+            }
+        }
+    }
+
+    /// Gruppen ohne Tabs verschwinden.
+    fn prune_groups(&mut self) {
+        let tabs = &self.tabs;
+        self.groups.retain(|g| tabs.iter().any(|t| t.group == Some(g.id) && t.main.is_none()));
+    }
+
+    /// Neue Gruppe mit einem Tab; die erste noch freie Farbe, der Name wird gleich eingetippt.
+    fn new_group(&mut self, tab: u64) {
+        let id = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        let color = (0..view::GROUP_COLORS.len() as u8)
+            .find(|c| !self.groups.iter().any(|g| g.color == *c))
+            .unwrap_or((self.groups.len() % view::GROUP_COLORS.len()) as u8);
+        self.groups.push(Group { id, name: "Neue Gruppe".into(), color, collapsed: false });
+        if let Some(t) = self.tab_mut(tab) {
+            t.group = Some(id);
+        }
+        self.prune_groups();
+        self.save_session();
+        self.redraw();
+        self.start_rename(Rename::Group(id));
+    }
+
+    /// Pinnt einen Tab in „Main“ an (abgelegt beim Ziehen).
+    fn pin_tab(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return };
+        let Some(url) = tab.url().filter(|_| !tab.is_internal() && !self.private) else {
+            return self.message("Eigene Seiten lassen sich nicht anpinnen.");
+        };
+        let (url, title) = (String::from(url), tab.title());
+        if self.tabs.iter().any(|t| t.main.as_deref() == Some(url.as_str())) {
+            return;
+        }
+        self.history.add_favorite(&url, &title);
+        self.favorites = self.history.favorites();
+        if let Some(tab) = self.tab_mut(id) {
+            tab.main = Some(url);
+            tab.group = None;
+        }
+        self.prune_groups();
+    }
+
+    /// Ein Eintrag wurde aus „Main“ herausgezogen: er wird ein normaler Tab an der Stelle.
+    fn unpin(&mut self, url: &str, slot: Slot) {
+        if self.private {
+            return;
+        }
+        self.history.remove_favorite(url);
+        self.favorites = self.history.favorites();
+        let id = match self.tabs.iter_mut().find(|t| t.main.as_deref() == Some(url)) {
+            Some(tab) => {
+                tab.main = None;
+                tab.id
+            }
+            // Noch nicht offen: kommt als schlafender Tab dorthin.
+            None => self.add_tab(url),
+        };
+        self.move_tab(id, slot);
+        self.prune_groups();
+    }
+
+    /// Legt einen Tab an einer Stelle der Liste ab (auch in eine Gruppe hinein oder heraus).
+    /// `true`, wenn sich etwas geändert hat.
+    fn move_tab(&mut self, id: u64, slot: Slot) -> bool {
+        let Some(from) = self.tabs.iter().position(|t| t.id == id) else { return false };
+        let first_of = |g: u32| self.tabs.iter().position(|t| t.group == Some(g) && t.id != id && t.main.is_none());
+        let (group, to) = match slot {
+            Slot::GroupHead(g) => (Some(g), first_of(g).unwrap_or(from)),
+            Slot::Tab(other) if other != id => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == other) else { return false };
+                (self.tabs[i].group, i)
+            }
+            Slot::End => (None, self.tabs.len() - 1),
+            _ => return false,
+        };
+        if self.tabs[from].group == group && from == to {
+            return false;
+        }
+        let mut tab = self.tabs.remove(from);
+        tab.group = group;
+        self.tabs.insert(to.min(self.tabs.len()), tab);
+        true
+    }
+
+    // ------------------------------------------------------------ Umbenennen
+
+    /// Zeigt ein Eingabefeld über dem Kopf von „Main“ oder einer Gruppe.
+    fn start_rename(&mut self, what: Rename) {
+        let slot = match what {
+            Rename::Main => Slot::MainHead,
+            Rename::Group(id) => Slot::GroupHead(id),
+        };
+        self.renaming = Some(what);
+        self.close_overlay();
+        self.relayout();
+        // Gleich zeichnen, damit die Zeilen (auch die einer neuen Gruppe) bekannt sind.
+        // SAFETY: eigenes Fenster.
+        let _ = unsafe { UpdateWindow(self.hwnd) };
+        let Some(row) = self.side_rows.borrow().iter().find(|r| r.slot == slot).copied() else {
+            self.renaming = None;
+            return self.relayout();
+        };
+        let name = match what {
+            Rename::Main => self.settings.get().main_name.clone(),
+            Rename::Group(id) => self.groups.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_default(),
+        };
+        let y = self.layout.side.y + row.top - self.tab_scroll;
+        let r = Rect::new(18.0, y + (row.bottom - row.top - 22.0) / 2.0, view::SIDEBAR - 60.0, 22.0).px(self.scale);
+        self.set_text(self.rename, &name);
+        // SAFETY: eigenes Eingabefeld.
+        unsafe {
+            let _ = SetWindowPos(
+                self.rename,
+                Some(HWND_TOP),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_SHOWWINDOW,
+            );
+            let _ = SetFocus(Some(self.rename));
+            SendMessageW(self.rename, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    /// Übernimmt den Namen (`keep`) oder verwirft ihn und blendet das Feld aus.
+    fn finish_rename(&mut self, keep: bool) {
+        let Some(what) = self.renaming.take() else { return };
+        let name = text_of(self.rename).trim().to_string();
+        // SAFETY: eigenes Eingabefeld.
+        let _ = unsafe { ShowWindow(self.rename, SW_HIDE) };
+        if keep && !name.is_empty() {
+            match what {
+                Rename::Main => self.settings.update(|s| s.main_name = name),
+                Rename::Group(id) => {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                        g.name = name;
+                    }
+                    self.save_session();
+                }
+            }
+        }
+        match &self.tab().view {
+            Some(v) => v.focus(),
+            None => self.focus_main(),
+        }
+        self.relayout();
+    }
+
+    // ------------------------------------------------------------ Hover-Zone
+
+    /// Im Hover-Modus wird die Maus regelmäßig abgefragt, sonst nicht.
+    fn watch_edge(&mut self) {
+        let hover = self.settings.get().sidebar == SidebarMode::Hover;
+        self.edge_since = None;
+        // SAFETY: Timer am eigenen Fenster.
+        unsafe {
+            if hover {
+                SetTimer(Some(self.hwnd), TIMER_EDGE, 40, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_EDGE);
+            }
+        }
+    }
+
+    /// Ist die Maus in der Zone am linken Rand (24 px, über der ganzen Höhe unter der oberen
+    /// Leiste)? Nach kurzer Zeit fährt die Leiste aus, direkt am Fensterrand sofort.
+    fn edge_tick(&mut self) {
+        if self.overlay_open || self.renaming.is_some() || self.minimized_since.is_some() {
+            self.edge_since = None;
+            return;
+        }
+        // SAFETY: nur Abfragen.
+        let (cursor, foreground, button) = unsafe {
+            let mut c = POINT::default();
+            let _ = GetCursorPos(&mut c);
+            let mut origin = POINT::default();
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+            let at = ((c.x - origin.x) as f32 / self.scale, (c.y - origin.y) as f32 / self.scale);
+            (at, GetForegroundWindow() == self.hwnd, GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0)
+        };
+        let (x, y) = cursor;
+        let bottom = self.layout.side.y + self.layout.side.h;
+        let inside = foreground && !button && x >= 0.0 && x < view::HOVER_ZONE && y > view::TOP && y < bottom;
+        if !inside {
+            self.edge_since = None;
+            return;
+        }
+        let since = *self.edge_since.get_or_insert_with(Instant::now);
+        if x < 2.0 || since.elapsed() >= EDGE_DELAY {
+            self.edge_since = None;
+            self.open_overlay();
+        }
     }
 
     fn refresh_rows(&mut self) {
@@ -1425,6 +1727,7 @@ impl App {
                     self.suggest(&text);
                 }
             }
+            (ID_RENAME, EN_KILLFOCUS) => self.finish_rename(true),
             (ID_SEARCH, EN_CHANGE) => {
                 self.page_scroll = 0.0;
                 self.refresh_rows();
@@ -1493,6 +1796,14 @@ impl App {
     /// `true`, wenn die Taste verarbeitet ist.
     fn key(&mut self, target: HWND, vk: u32) -> bool {
         // Tasten in der Seite meldet WebView2 selbst.
+        if target == self.rename {
+            match VIRTUAL_KEY(vk as u16) {
+                VK_RETURN => self.finish_rename(true),
+                VK_ESCAPE => self.finish_rename(false),
+                _ => return false,
+            }
+            return true;
+        }
         if ![self.hwnd, self.address, self.search].contains(&target) {
             return false;
         }
@@ -1577,17 +1888,43 @@ impl App {
             self.redraw_hover(before.0);
             self.redraw_hover(Some(s));
         }
+        let side = match s {
+            Surface::Overlay => Rect::new(0.0, 0.0, view::SIDEBAR, self.layout.side.h),
+            _ => self.layout.side,
+        };
         if let Some(id) = self.dragging {
-            let side = match s {
-                Surface::Overlay => Rect::new(0.0, 0.0, view::SIDEBAR, self.layout.side.h),
-                _ => self.layout.side,
-            };
-            let to = self.drop_index(side, at.1);
-            if let Some(from) = self.tabs.iter().position(|t| t.id == id).filter(|f| *f != to) {
-                let tab = self.tabs.remove(from);
-                self.tabs.insert(to, tab);
+            // Über „Main“ wird der Tab beim Loslassen angepinnt, sonst wandert er gleich mit.
+            let slot = self.side_slot(side, at.1);
+            let into_main = matches!(slot, Slot::MainHead | Slot::Main(_));
+            let mut changed = into_main != self.drop_main;
+            self.drop_main = into_main;
+            if !into_main {
+                changed |= self.move_tab(id, slot);
+            }
+            if changed {
                 self.redraw_hover(Some(s));
             }
+        }
+        if let Some((url, moved, _)) = self.dragging_main.clone() {
+            let slot = self.side_slot(side, at.1);
+            let out = match slot {
+                Slot::Main(j) => {
+                    // Innerhalb von „Main“ verschieben.
+                    if let Some(from) = self.favorites.iter().position(|f| f.url == url).filter(|f| *f != j)
+                        && j < self.favorites.len()
+                    {
+                        let f = self.favorites.remove(from);
+                        self.favorites.insert(j, f);
+                        self.dragging_main = Some((url, true, None));
+                        self.redraw_hover(Some(s));
+                        return;
+                    }
+                    None
+                }
+                Slot::MainHead => None,
+                other => Some(other),
+            };
+            self.dragging_main = Some((url, moved, out));
         }
         // Am linken Rand fährt die Seitenleiste aus.
         let edge = s == Surface::Main && at.0 < view::EDGE && at.1 > view::TOP;
@@ -1598,8 +1935,10 @@ impl App {
 
     fn mouse_down(&mut self, s: Surface, at: (f32, f32)) {
         self.pressed = self.hit(s, at).map(|h| h.act.clone());
-        if let Some(Act::SelectTab(id)) = &self.pressed {
-            self.dragging = Some(*id);
+        match &self.pressed {
+            Some(Act::SelectTab(id)) => self.dragging = Some(*id),
+            Some(Act::OpenFavorite(url)) => self.dragging_main = Some((url.clone(), false, None)),
+            _ => {}
         }
         if s == Surface::Main && self.pressed.is_none() {
             self.close_suggestions();
@@ -1611,8 +1950,28 @@ impl App {
 
     fn mouse_up(&mut self, s: Surface, at: (f32, f32)) {
         let pressed = self.pressed.take();
-        if self.dragging.take().is_some() {
+        if let Some(id) = self.dragging.take() {
+            if std::mem::take(&mut self.drop_main) {
+                self.pin_tab(id);
+            }
+            self.prune_groups();
             self.save_session();
+            self.redraw();
+        }
+        if let Some((url, moved, out)) = self.dragging_main.take() {
+            match out {
+                Some(slot) => {
+                    self.unpin(&url, slot);
+                    self.save_session();
+                    return self.redraw();
+                }
+                None if moved => {
+                    let urls: Vec<String> = self.favorites.iter().map(|f| f.url.clone()).collect();
+                    self.history.set_favorite_order(&urls);
+                    return self.redraw();
+                }
+                None => {}
+            }
         }
         // Nur auslösen, wenn auf derselben Fläche losgelassen wird.
         if let (Some(p), Some(h)) = (pressed, self.hit(s, at)) {
@@ -1636,6 +1995,8 @@ impl App {
         self.menu = match self.hit(s, at).map(|h| h.act.clone()) {
             Some(Act::SelectTab(id) | Act::CloseTab(id)) => Some(Menu::Tab(id)),
             Some(Act::OpenFavorite(url)) => Some(Menu::Favorite(url)),
+            Some(Act::ToggleGroup(id)) => Some(Menu::Group(id)),
+            Some(Act::MainHeader) => Some(Menu::MainHeader),
             _ => None,
         };
         if self.menu.is_some() {
@@ -1665,30 +2026,61 @@ impl App {
 
     // ------------------------------------------------------------ Rechtsklick-Menüs
 
-    fn menu_items(&self) -> Vec<(u32, &'static str)> {
+    fn menu_items(&self) -> Vec<(u32, String)> {
+        let item = |id: u32, label: &str| (id, label.to_string());
+        let sep = || (0, String::new());
         match &self.menu {
             Some(Menu::Tab(id)) => {
                 let Some(tab) = self.tabs.iter().find(|t| t.id == *id) else { return Vec::new() };
                 let mut v = Vec::new();
                 if !tab.is_internal() {
-                    let url = tab.url().map(String::from).unwrap_or_default();
-                    let pinned = self.favorites.iter().any(|f| f.url == url);
-                    v.extend([(1, "Neu laden"), (2, "Duplizieren")]);
-                    v.push((3, if pinned { "Favorit lösen" } else { "Als Favorit anpinnen" }));
-                    v.extend([(4, "Zum Schnellzugriff"), (5, "Adresse kopieren"), (0, "")]);
-                    if tab.view.is_some() {
-                        v.push((6, "Jetzt schlafen legen"));
+                    let pinned = tab.main.is_some();
+                    v.extend([item(1, "Neu laden"), item(2, "Duplizieren")]);
+                    v.push(item(3, if pinned { "Aus Main lösen" } else { "In Main anpinnen" }));
+                    v.extend([item(4, "Zum Schnellzugriff"), item(5, "Adresse kopieren")]);
+                }
+                if tab.main.is_none() {
+                    // Gruppen: neue Gruppe, in eine andere, aus der Gruppe heraus.
+                    v.push(sep());
+                    v.push(item(20, "Zu neuer Gruppe"));
+                    for (i, g) in self.groups.iter().enumerate().filter(|(_, g)| tab.group != Some(g.id)) {
+                        let name = if g.name.trim().is_empty() { "Gruppe" } else { g.name.as_str() };
+                        v.push((100 + i as u32, format!("In Gruppe „{name}“")));
+                    }
+                    if tab.group.is_some() {
+                        v.push(item(21, "Aus Gruppe nehmen"));
                     }
                 }
-                v.push((7, "Schließen"));
+                v.push(sep());
+                if !tab.is_internal() && tab.view.is_some() {
+                    v.push(item(6, "Jetzt schlafen legen"));
+                }
+                v.push(item(7, "Schließen"));
                 if self.tabs.len() > 1 {
-                    v.push((8, "Andere schließen"));
+                    v.push(item(8, "Andere schließen"));
                 }
                 v
             }
-            Some(Menu::Favorite(_)) => {
-                vec![(10, "In neuem Tab öffnen"), (5, "Adresse kopieren"), (0, ""), (3, "Favorit lösen")]
+            Some(Menu::Favorite(url)) => {
+                let open = self.tabs.iter().any(|t| t.main.as_deref() == Some(url.as_str()));
+                let mut v = vec![item(10, "In neuem Tab öffnen"), item(5, "Adresse kopieren"), sep()];
+                if open {
+                    v.push(item(11, "Tab schließen"));
+                }
+                v.push(item(3, "Aus Main lösen"));
+                v
             }
+            Some(Menu::Group(id)) => {
+                let Some(g) = self.groups.iter().find(|g| g.id == *id) else { return Vec::new() };
+                let mut v = vec![item(30, "Umbenennen"), item(31, if g.collapsed { "Aufklappen" } else { "Zuklappen" }), sep()];
+                for (i, (_, name)) in view::GROUP_COLORS.iter().enumerate() {
+                    let mark = if g.color as usize == i { "● " } else { "" };
+                    v.push((40 + i as u32, format!("{mark}{name}")));
+                }
+                v.extend([sep(), item(32, "Gruppe auflösen"), item(33, "Tabs der Gruppe schließen")]);
+                v
+            }
+            Some(Menu::MainHeader) => vec![item(30, "Umbenennen")],
             None => Vec::new(),
         }
     }
@@ -1704,7 +2096,13 @@ impl App {
                         self.reload();
                     }
                     2 => self.open_tab(&url, false),
-                    3 => self.toggle_favorite(&url, &title),
+                    3 => match self.tab_mut(id).and_then(|t| t.main.clone()) {
+                        Some(main) => self.toggle_favorite(&main, &title),
+                        None => {
+                            self.pin_tab(id);
+                            self.save_session();
+                        }
+                    },
                     4 => self.settings.update(|s| s.tiles.push(Tile::new(&title, &url))),
                     5 => copy(self.hwnd, &url, false),
                     6 if id == self.active => self.run_shortcut(Shortcut::Sleep),
@@ -1717,6 +2115,25 @@ impl App {
                             self.close_tab(t);
                         }
                     }
+                    20 => return self.new_group(id),
+                    21 => {
+                        if let Some(t) = self.tab_mut(id) {
+                            t.group = None;
+                        }
+                        // Hinter die übrigen Tabs der Gruppe, damit die Reihenfolge stimmt.
+                        self.prune_groups();
+                        self.save_session();
+                    }
+                    c if c >= 100 => {
+                        if let Some(g) = self.groups.get((c - 100) as usize).map(|g| g.id) {
+                            self.move_tab(id, Slot::GroupHead(g));
+                            if let Some(t) = self.tab_mut(id) {
+                                t.group = Some(g);
+                            }
+                            self.prune_groups();
+                            self.save_session();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1724,8 +2141,45 @@ impl App {
                 10 => self.open_tab(&url, false),
                 5 => copy(self.hwnd, &url, false),
                 3 => self.toggle_favorite(&url, ""),
+                11 => {
+                    // Der Eintrag bleibt in Main, nur der Tab geht zu.
+                    if let Some(id) = self.tabs.iter().find(|t| t.main.as_deref() == Some(url.as_str())).map(|t| t.id) {
+                        self.close_tab(id);
+                    }
+                }
                 _ => {}
             },
+            Some(Menu::Group(id)) => match command {
+                30 => return self.start_rename(Rename::Group(id)),
+                31 => self.act(Act::ToggleGroup(id)),
+                c @ 40..48 => {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                        g.color = (c - 40) as u8;
+                    }
+                    self.save_session();
+                }
+                32 => {
+                    for t in self.tabs.iter_mut().filter(|t| t.group == Some(id)) {
+                        t.group = None;
+                    }
+                    self.prune_groups();
+                    self.save_session();
+                }
+                33 => {
+                    let ids: Vec<u64> = self.tabs.iter().filter(|t| t.group == Some(id)).map(|t| t.id).collect();
+                    for t in ids {
+                        self.close_tab(t);
+                    }
+                    self.prune_groups();
+                    self.save_session();
+                }
+                _ => {}
+            },
+            Some(Menu::MainHeader) => {
+                if command == 30 {
+                    return self.start_rename(Rename::Main);
+                }
+            }
             None => {}
         }
         self.redraw();
@@ -1763,7 +2217,7 @@ impl App {
             let _ = ClientToScreen(self.hwnd, &mut origin);
             let r = Rect::new(-8.0, view::TOP - 4.0, view::SIDEBAR + 20.0, self.layout.side.h + 8.0);
             let inside = r.contains(((c.x - origin.x) as f32 / self.scale, (c.y - origin.y) as f32 / self.scale));
-            let keep = inside || self.dragging.is_some() || self.menu.is_some();
+            let keep = inside || self.dragging.is_some() || self.dragging_main.is_some() || self.menu.is_some();
             let before = self.overlay_shown;
             self.overlay_shown = (before + if keep { 0.14 } else { -0.14 }).clamp(0.0, 1.0);
             if self.overlay_shown == 0.0 {
@@ -1809,7 +2263,8 @@ impl App {
             return;
         }
         let (w, h) = (r.right as f32 / self.scale, r.bottom as f32 / self.scale);
-        let mode = self.settings.get().sidebar;
+        // Beim Umbenennen steht die Leiste kurz fest: die ausgefahrene kann keine Tastatur bekommen.
+        let mode = if self.renaming.is_some() { SidebarMode::Pinned } else { self.settings.get().sidebar };
         let page = self.tab().page();
         self.layout = Layout::new(w, h, mode, self.info.is_some(), page.is_none());
         self.tab_scroll = self.tab_scroll.min(self.max_tab_scroll());
@@ -2249,6 +2704,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|a| match wp.0 {
                     TIMER_SLEEP => a.sleep_tick(),
                     TIMER_OVERLAY => a.overlay_tick(),
+                    TIMER_EDGE => a.edge_tick(),
                     _ => {}
                 });
                 return LRESULT(0);

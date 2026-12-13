@@ -42,13 +42,19 @@ Release: `powershell -File scripts\release.ps1 [-Notes "Was ist neu"] [-Publish]
 | Strg+T, Strg+W, Strg+Umschalt+T | Tab öffnen, schließen, wieder öffnen |
 | Strg+Tab, Strg+1 … 9 | Tab wechseln |
 | Strg+B | Seitenleiste: fest ↔ beim Hovern |
-| Strg+D | Favorit anpinnen / lösen |
+| Strg+D | In „Main“ anpinnen / lösen |
 | Strg+H, Strg+J | Verlauf, Downloads |
 | Strg+Umschalt+N | Privates Fenster |
 | Strg+Umschalt+Z | Aktiven Tab sofort schlafen legen |
 | Strg+F, F12 | Suchen in der Seite, Entwicklerwerkzeuge (von WebView2) |
 
-Rechtsklick auf Tabs und Favoriten öffnet ein Menü, Ziehen sortiert Tabs um. !Bangs wie `!w`, `!yt`
+Rechtsklick auf Tabs und Favoriten öffnet ein Menü, Ziehen sortiert Tabs um.
+
+Seitenleiste: Oben steht der Abschnitt „Main“ (Name per Rechtsklick änderbar) mit den angepinnten
+Seiten, die wie normale Tabs aussehen; ohne offenen Tab sind sie blass. Einen Tab hineinziehen pinnt
+ihn an, herausziehen löst ihn. Darunter liegen farbige Gruppen (Rechtsklick auf einen Tab → „Zu
+neuer Gruppe“); ein Klick auf den Kopf klappt sie zu, Rechtsklick ändert Name und Farbe. Im
+Hover-Modus fährt die Leiste aus, wenn die Maus kurz in den linken 24 Pixeln bleibt. !Bangs wie `!w`, `!yt`
 oder `!gh` löst Vyre lokal auf (Liste in `src/search.rs`).
 
 ## Passwörter und Datenschutz

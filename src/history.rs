@@ -252,6 +252,16 @@ impl Store {
         n
     }
 
+    /// Speichert eine neue Reihenfolge der angepinnten Seiten.
+    pub fn set_favorite_order(&self, urls: &[String]) {
+        let mut db = self.db();
+        let Ok(tx) = db.transaction() else { return };
+        for (i, url) in urls.iter().enumerate() {
+            let _ = tx.execute("UPDATE favorites SET pos = ?2 WHERE url = ?1", params![url, i as i64 + 1]);
+        }
+        let _ = tx.commit();
+    }
+
     pub fn remove_favorite(&self, url: &str) {
         let _ = self.db().execute("DELETE FROM favorites WHERE url = ?1", params![url]);
     }
@@ -319,5 +329,10 @@ mod tests {
         ]);
         assert!(!s.toggle_favorite("https://a.de/", "A"));
         assert_eq!(s.favorites().len(), 1);
+        // Neue Reihenfolge.
+        assert!(s.toggle_favorite("https://c.de/", "C"));
+        s.set_favorite_order(&["https://c.de/".into(), "https://b.de/".into()]);
+        let urls: Vec<String> = s.favorites().into_iter().map(|f| f.url).collect();
+        assert_eq!(urls, ["https://c.de/", "https://b.de/"]);
     }
 }

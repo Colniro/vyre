@@ -2,7 +2,7 @@
 //!
 //! Beim Zeichnen entsteht nebenbei die Liste der anklickbaren Flächen ([`Hit`]).
 
-use crate::app::{Act, App, Info, Surface};
+use crate::app::{Act, App, Info, Surface, Tab};
 use crate::pages::{self, Page};
 use crate::paint::{Align, Color, Font, Painter, Rect, host_color};
 use crate::search::ENGINES;
@@ -12,6 +12,48 @@ pub const TOP: f32 = 46.0;
 pub const SIDEBAR: f32 = 248.0;
 /// So breit bleibt im Hover-Modus links der Rand, der die Leiste ausfahren lässt.
 pub const EDGE: f32 = 5.0;
+/// So breit ist im Hover-Modus die Zone am linken Rand, in der die Leiste ausfährt (sie liegt
+/// unsichtbar über der Seite; die Maus wird dafür abgefragt).
+pub const HOVER_ZONE: f32 = 24.0;
+const SECTION_HEAD: f32 = 26.0;
+const GROUP_HEAD: f32 = 28.0;
+/// So weit sind die Tabs einer Gruppe eingerückt.
+const GROUP_INDENT: f32 = 6.0;
+
+/// Die feste Auswahl an Gruppenfarben (wie in Chrome und Helium) mit ihren Namen.
+pub const GROUP_COLORS: [(Color, &str); 8] = [
+    (Color::rgb(0x8a, 0xb4, 0xf8), "Blau"),
+    (Color::rgb(0xf2, 0x8b, 0x82), "Rot"),
+    (Color::rgb(0xfd, 0xd6, 0x63), "Gelb"),
+    (Color::rgb(0x81, 0xc9, 0x95), "Grün"),
+    (Color::rgb(0xff, 0x8b, 0xcb), "Pink"),
+    (Color::rgb(0xd7, 0xae, 0xfb), "Lila"),
+    (Color::rgb(0x78, 0xd9, 0xec), "Türkis"),
+    (Color::rgb(0xfc, 0xad, 0x70), "Orange"),
+];
+/// Schrift auf den hellen Gruppenfarben.
+const ON_GROUP: Color = Color::rgb(0x20, 0x21, 0x24);
+
+/// Was in einer Zeile der Seitenleiste liegt (zum Ziehen und Ablegen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    MainHead,
+    /// Ein Eintrag im obersten Abschnitt (Nummer in den Favoriten).
+    Main(usize),
+    NewTab,
+    GroupHead(u32),
+    Tab(u64),
+    /// Unter dem letzten Tab.
+    End,
+}
+
+/// Eine Zeile der Seitenleiste: oben und unten, gemessen vom Anfang der Liste (ohne Scrollen).
+#[derive(Clone, Copy, Debug)]
+pub struct SideRow {
+    pub top: f32,
+    pub bottom: f32,
+    pub slot: Slot,
+}
 const INFO: f32 = 46.0;
 const TAB: f32 = 36.0;
 const FOOTER: f32 = 48.0;
@@ -228,7 +270,8 @@ impl App {
         }
     }
 
-    /// Favoriten oben, Tabs darunter, Knöpfe zu den eigenen Seiten unten.
+    /// Oben der Abschnitt „Main“ (angepinnte Seiten als Tab-Zeilen), darunter die farbigen
+    /// Gruppen und die übrigen Tabs, unten Knöpfe zu den eigenen Seiten.
     fn draw_sidebar(&self, pen: &mut Pen, r: Rect) {
         if r.w <= 0.0 {
             return;
@@ -239,22 +282,47 @@ impl App {
         let list = Rect::new(r.x, r.y, r.w, r.h - FOOTER);
         let first_hit = pen.hits.len();
         pen.p.clip(list);
-        let mut y = r.y + 4.0 - self.tab_scroll;
+        // Zeilen werden vom Anfang der Liste aus gemessen, unabhängig von Scrollen und Fenster.
+        let origin = r.y - self.tab_scroll;
+        let mut y = origin + 4.0;
+        let mut rows = Vec::new();
+        let row = |rows: &mut Vec<SideRow>, top: f32, h: f32, slot: Slot| {
+            rows.push(SideRow { top: top - origin, bottom: top + h - origin, slot });
+        };
 
-        // Favoriten: vier pro Zeile.
-        let size = 48.0;
-        let gap = (r.w - 24.0 - 4.0 * size) / 3.0;
+        // Main: die angepinnten Seiten, wie normale Tabs.
+        let main_top = y;
+        let head = Rect::new(r.x + 8.0, y, r.w - 16.0, SECTION_HEAD);
+        pen.hit(head, Act::MainHeader);
+        let name = self.settings.get().main_name.clone();
+        pen.p.text(Rect::new(head.x + 8.0, head.y, head.w - 16.0, head.h), &name, Font::Small, Align::Left, t.dim);
+        row(&mut rows, y, SECTION_HEAD, Slot::MainHead);
+        y += SECTION_HEAD;
         for (i, f) in self.favorites.iter().enumerate() {
-            let (col, line) = ((i % 4) as f32, (i / 4) as f32);
-            let c = Rect::new(r.x + 12.0 + col * (size + gap), y + line * (size + 8.0), size, size);
-            let hover = pen.hit(c, Act::OpenFavorite(f.url.clone()));
-            pen.p.round(c, 12.0, if hover { t.hover } else { t.surface });
-            let host = host_label(&f.url);
-            pen.letter(c.inset(9.0), &host, &host, 1.0);
+            let c = Rect::new(r.x + 8.0, y, r.w - 16.0, TAB - 2.0);
+            let tab = self.tabs.iter().find(|t| t.main.as_deref() == Some(f.url.as_str()));
+            let title = match tab {
+                Some(tab) => tab.title(),
+                None if f.title.trim().is_empty() => host_label(&f.url),
+                None => f.title.clone(),
+            };
+            self.tab_row(pen, c, list, tab, &title, &f.url, Act::OpenFavorite(f.url.clone()));
+            row(&mut rows, y, TAB, Slot::Main(i));
+            y += TAB;
         }
-        if !self.favorites.is_empty() {
-            y += self.favorites.len().div_ceil(4) as f32 * (size + 8.0) + 6.0;
+        if self.favorites.is_empty() {
+            let c = Rect::new(r.x + 16.0, y, r.w - 32.0, TAB - 6.0);
+            pen.p.text(c, "Tabs hierher ziehen", Font::Small, Align::Left, t.dim.alpha(0.7));
+            row(&mut rows, y, TAB - 4.0, Slot::Main(0));
+            y += TAB - 4.0;
         }
+        if self.drop_main {
+            // Ein Tab wird gerade hineingezogen.
+            pen.p.outline(Rect::new(r.x + 5.0, main_top, r.w - 10.0, y - main_top + 2.0), 10.0, t.accent.alpha(0.8));
+        }
+        y += 5.0;
+        pen.p.fill(Rect::new(r.x + 14.0, y, r.w - 28.0, 1.0), t.surface);
+        y += 6.0;
 
         let new = Rect::new(r.x + 8.0, y, r.w - 16.0, TAB - 2.0);
         if pen.hit(new, Act::NewTab) {
@@ -262,46 +330,51 @@ impl App {
         }
         pen.p.icon(Rect::new(new.x + 6.0, new.y, 24.0, new.h), '\u{E710}', Font::Icon, t.dim);
         pen.p.text(Rect::new(new.x + 38.0, new.y, new.w - 46.0, new.h), "Neuer Tab", Font::Body, Align::Left, t.dim);
+        row(&mut rows, y, TAB, Slot::NewTab);
         y += TAB + 2.0;
 
-        for tab in &self.tabs {
-            let c = Rect::new(r.x + 8.0, y, r.w - 16.0, TAB - 2.0);
-            y += TAB;
-            // Unsichtbare Zeilen überspringen.
-            if c.y + c.h < list.y || c.y > list.y + list.h {
-                continue;
+        // Farbige Gruppen: ein voll gefärbter Kopf, die Tabs eingerückt mit einer Linie links.
+        for g in &self.groups {
+            let (color, _) = GROUP_COLORS[g.color as usize % GROUP_COLORS.len()];
+            let members: Vec<&Tab> = self.tabs.iter().filter(|t| t.group == Some(g.id) && t.main.is_none()).collect();
+            let h = Rect::new(r.x + 8.0, y, r.w - 16.0, GROUP_HEAD - 2.0);
+            let hover = pen.hit(h, Act::ToggleGroup(g.id));
+            pen.p.round(h, 7.0, if hover { color } else { color.alpha(0.9) });
+            let label = match (g.collapsed, g.name.trim().is_empty()) {
+                (true, true) => format!("Gruppe · {}", members.len()),
+                (true, false) => format!("{} · {}", g.name, members.len()),
+                (false, true) => "Gruppe".to_string(),
+                (false, false) => g.name.clone(),
+            };
+            pen.p.text(Rect::new(h.x + 10.0, h.y, h.w - 40.0, h.h), &label, Font::Bold, Align::Left, ON_GROUP);
+            let chevron = if g.collapsed { '\u{E76C}' } else { '\u{E70D}' };
+            pen.p.icon(Rect::new(h.x + h.w - 28.0, h.y, 24.0, h.h), chevron, Font::SmallIcon, ON_GROUP);
+            row(&mut rows, y, GROUP_HEAD, Slot::GroupHead(g.id));
+            y += GROUP_HEAD;
+            // Zugeklappt bleibt nur der gerade offene Tab sichtbar.
+            let shown: Vec<&Tab> = members.into_iter().filter(|t| !g.collapsed || t.id == self.active).collect();
+            let start = y;
+            for tab in &shown {
+                let c = Rect::new(r.x + 8.0 + GROUP_INDENT, y, r.w - 16.0 - GROUP_INDENT, TAB - 2.0);
+                self.tab_row(pen, c, list, Some(tab), &tab.title(), "", Act::SelectTab(tab.id));
+                row(&mut rows, y, TAB, Slot::Tab(tab.id));
+                y += TAB;
             }
-            let active = tab.id == self.active;
-            let hover = pen.hit(c, Act::SelectTab(tab.id));
-            if active || hover {
-                pen.p.round(c, 9.0, if active { t.active } else { t.hover });
+            if !shown.is_empty() {
+                pen.p.round(Rect::new(r.x + 8.0, start + 3.0, 2.0, y - start - 8.0), 1.0, color);
             }
-            // Schlafende Tabs sind blasser.
-            let asleep = tab.view.is_none() && !tab.is_internal();
-            let alpha = if asleep && !active { 0.45 } else { 1.0 };
-            let state = tab.state.borrow();
-            let url = state.url.as_ref().map(|u| u.to_string()).unwrap_or_default();
-            let icon = Rect::new(c.x + 8.0, c.y + (c.h - 20.0) / 2.0, 20.0, 20.0);
-            if tab.is_internal() {
-                pen.p.icon(icon, '\u{E7C3}', Font::Icon, t.dim);
-            } else {
-                let host = host_label(&url);
-                pen.letter(icon, &host, &host, alpha);
-            }
-            let close_w = if hover { 30.0 } else { 8.0 };
-            let label = Rect::new(c.x + 38.0, c.y, c.w - 38.0 - close_w, c.h);
-            pen.p.text(label, &tab.title(), Font::Body, Align::Left, t.text.alpha(alpha.max(0.6)));
-            if state.loading && tab.view.is_some() {
-                pen.p.dot(icon.x + 19.0, icon.y + 1.0, 4.0, t.accent);
-            }
-            if hover {
-                let x = Rect::new(c.x + c.w - 28.0, c.y + 5.0, 24.0, 24.0);
-                if pen.hit(x, Act::CloseTab(tab.id)) {
-                    pen.p.round(x, 6.0, t.surface);
-                }
-                pen.p.icon(x, '\u{E711}', Font::SmallIcon, t.text);
-            }
+            y += 4.0;
         }
+
+        for tab in self.tabs.iter().filter(|t| t.group.is_none() && t.main.is_none()) {
+            let c = Rect::new(r.x + 8.0, y, r.w - 16.0, TAB - 2.0);
+            self.tab_row(pen, c, list, Some(tab), &tab.title(), "", Act::SelectTab(tab.id));
+            row(&mut rows, y, TAB, Slot::Tab(tab.id));
+            y += TAB;
+        }
+        row(&mut rows, y, TAB, Slot::End);
+        self.side_rows.replace(rows);
+        self.side_height.set(y - origin + 8.0);
         pen.p.unclip();
         // Herausgescrollte Flächen dürfen unten nicht anklickbar sein.
         for h in &mut pen.hits[first_hit..] {
@@ -505,19 +578,64 @@ impl App {
         }
     }
 
-    /// Über welchem Tab ist die Maus beim Ziehen? Liefert den neuen Platz.
-    pub fn drop_index(&self, side: Rect, y: f32) -> usize {
-        let favorites =
-            if self.favorites.is_empty() { 0.0 } else { self.favorites.len().div_ceil(4) as f32 * 56.0 + 6.0 };
-        let first = side.y + 4.0 - self.tab_scroll + favorites + TAB + 2.0;
-        (((y - first) / TAB).max(0.0) as usize).min(self.tabs.len().saturating_sub(1))
+    /// Eine Zeile wie ein Tab: Anfangsbuchstabe, Titel, beim Darüberfahren ×. `tab`: der offene
+    /// Tab dazu (ein Eintrag in „Main“ kann auch ohne offenen Tab dastehen, dann schläft er).
+    #[allow(clippy::too_many_arguments)]
+    fn tab_row(&self, pen: &mut Pen, c: Rect, list: Rect, tab: Option<&Tab>, title: &str, url: &str, act: Act) {
+        // Unsichtbare Zeilen überspringen.
+        if c.y + c.h < list.y || c.y > list.y + list.h {
+            return;
+        }
+        let t = pen.t;
+        let active = tab.is_some_and(|tab| tab.id == self.active);
+        let hover = pen.hit(c, act);
+        if active || hover {
+            pen.p.round(c, 9.0, if active { t.active } else { t.hover });
+        }
+        // Schlafende Tabs sind blasser.
+        let asleep = tab.is_none_or(|tab| tab.view.is_none() && !tab.is_internal());
+        let alpha = if asleep && !active { 0.45 } else { 1.0 };
+        let url = match tab {
+            Some(tab) => tab.state.borrow().url.as_ref().map(|u| u.to_string()).unwrap_or_default(),
+            None => url.to_string(),
+        };
+        let icon = Rect::new(c.x + 8.0, c.y + (c.h - 20.0) / 2.0, 20.0, 20.0);
+        if tab.is_some_and(|tab| tab.is_internal()) {
+            pen.p.icon(icon, '\u{E7C3}', Font::Icon, t.dim);
+        } else {
+            let host = host_label(&url);
+            pen.letter(icon, &host, &host, alpha);
+        }
+        let close = hover && tab.is_some();
+        let close_w = if close { 30.0 } else { 8.0 };
+        let label = Rect::new(c.x + 38.0, c.y, c.w - 38.0 - close_w, c.h);
+        pen.p.text(label, title, Font::Body, Align::Left, t.text.alpha(alpha.max(0.6)));
+        if let Some(tab) = tab {
+            if tab.state.borrow().loading && tab.view.is_some() {
+                pen.p.dot(icon.x + 19.0, icon.y + 1.0, 4.0, t.accent);
+            }
+            if close {
+                let x = Rect::new(c.x + c.w - 28.0, c.y + 5.0, 24.0, 24.0);
+                if pen.hit(x, Act::CloseTab(tab.id)) {
+                    pen.p.round(x, 6.0, t.surface);
+                }
+                pen.p.icon(x, '\u{E711}', Font::SmallIcon, t.text);
+            }
+        }
+    }
+
+    /// Was beim Ziehen unter der Maus liegt (`side`: wo die Leiste gerade gezeichnet ist).
+    pub fn side_slot(&self, side: Rect, y: f32) -> Slot {
+        let at = y - side.y + self.tab_scroll;
+        let rows = self.side_rows.borrow();
+        if rows.first().is_some_and(|r| at < r.top) {
+            return Slot::MainHead;
+        }
+        rows.iter().find(|r| at >= r.top && at < r.bottom).map_or(Slot::End, |r| r.slot)
     }
 
     /// Wie weit sich die Tab-Liste scrollen lässt.
     pub fn max_tab_scroll(&self) -> f32 {
-        let favorites =
-            if self.favorites.is_empty() { 0.0 } else { self.favorites.len().div_ceil(4) as f32 * 56.0 + 6.0 };
-        let all = 4.0 + favorites + TAB + 2.0 + self.tabs.len() as f32 * TAB + 8.0;
-        (all - (self.layout.side.h - FOOTER)).max(0.0)
+        (self.side_height.get() - (self.layout.side.h - FOOTER)).max(0.0)
     }
 }

@@ -61,6 +61,8 @@ pub struct Settings {
     pub gpu: bool,
     /// Fenster: x, y, Breite, Höhe (physische Pixel), 1 = maximiert.
     pub window: Option<[i32; 5]>,
+    /// Name des obersten Abschnitts der Seitenleiste (die angepinnten Seiten).
+    pub main_name: String,
 }
 
 fn default_tiles() -> Vec<Tile> {
@@ -85,6 +87,7 @@ impl Default for Settings {
             sleep_after: 30,
             gpu: true,
             window: None,
+            main_name: "Main".into(),
         }
     }
 }
@@ -133,6 +136,8 @@ impl Settings {
                 "updates" => s.updates = value.to_string(),
                 "schlafen_nach" => s.sleep_after = value.parse().unwrap_or(30),
                 "grafikkarte" => s.gpu = value != "aus",
+                "hauptabschnitt" if !value.is_empty() => s.main_name = value.to_string(),
+                "hauptabschnitt" => {}
                 "fenster" => {
                     let n: Vec<i32> = value.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if let Ok(w) = <[i32; 5]>::try_from(n) {
@@ -173,6 +178,8 @@ impl Settings {
         t += &format!("schlafen_nach = {}\n", self.sleep_after);
         t += "# Grafikkarte für Webseiten: an oder aus (aus spart Speicher, Videos rechnet der Prozessor)\n";
         t += &format!("grafikkarte = {}\n", if self.gpu { "an" } else { "aus" });
+        t += "# Name des obersten Abschnitts der Seitenleiste\n";
+        t += &format!("hauptabschnitt = {}\n", self.main_name);
         if let Some([x, y, w, h, m]) = self.window {
             t += &format!("fenster = {x}, {y}, {w}, {h}, {m}\n");
         }
@@ -239,6 +246,7 @@ mod tests {
             sleep_after: 120,
             gpu: false,
             window: Some([10, -20, 1280, 800, 1]),
+            main_name: "Wichtig".into(),
         };
         let back = Settings::parse(&s.to_text());
         assert_eq!(back.sidebar, SidebarMode::Hover);
@@ -250,6 +258,8 @@ mod tests {
         assert_eq!(back.sleep_after, 120);
         assert!(!back.gpu);
         assert_eq!(back.window, Some([10, -20, 1280, 800, 1]));
+        assert_eq!(back.main_name, "Wichtig");
+        assert_eq!(Settings::parse("").main_name, "Main");
     }
 
     #[test]
